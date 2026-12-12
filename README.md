@@ -27,8 +27,19 @@ From [Ideogram-4.6-dev-Comfy](https://huggingface.co/ideogram-ai/Ideogram-4.6-de
 3. Queue it. The first run encodes images and captions into `ideogram46_cache` inside the image folder. Later runs reuse
    that, and only re-encode what changed.
 
-Cancelling the queue saves the training state. To continue, turn on `resume` and queue again. The run then continues
-exactly as if it had never stopped. An existing LoRA is never overwritten by a new run.
+An existing LoRA is never overwritten by a new run.
+
+## Resume
+
+Every save and cancelling the queue write `<output_name>.state`, always only the latest one. Turn on `resume` to continue:
+
+- `state_file` empty: continues `<output_name>.state` in `output_dir`. With unchanged settings the result is the same as
+  if the run had never stopped.
+- `state_file` set to the path of a `.state` file: continues from that file. Unless it is the run's own state, use an
+  `output_name` that does not exist yet.
+- `max_train_epochs` is the total including the epochs already trained: 20 trained and 24 set means 4 more.
+- Dim and alpha come from the state. Everything else may be changed, including the images. After changing the optimizer
+  it starts without its momentum.
 
 ## Edit training (optional)
 

@@ -327,15 +327,17 @@ def save_state(path, loras, optimizer, ema, step, settings, losses):
     logging.info(f"[Ideogram LoRA] Saved training state at step {step}: {path}")
 
 
-def load_state(path, loras, optimizer, settings):
-    state = torch.load(path, map_location="cpu", weights_only=True)
-    changed = {k: (state["settings"].get(k), v) for k, v in settings.items() if state["settings"].get(k) != v}
-    if changed:
-        raise ValueError("Cannot resume, these settings differ from the saved state (saved, now): " + json.dumps(changed))
+def restore_state(state, loras, optimizer, optimizer_type, steps_per_epoch):
+    """Loads the weights and returns the step to continue at."""
     for name, lora in loras.items():
         lora.load_state_dict(state["loras"][name])
-    optimizer.load_state_dict(state["optimizer"])
-    return state["step"], state["losses"], state["ema"]
+    saved = state["settings"]
+    if saved["optimizer"] == optimizer_type:
+        optimizer.load_state_dict(state["optimizer"])
+    else:
+        logging.warning(f"[Ideogram LoRA] The state was trained with {saved['optimizer']}, {optimizer_type} starts without its momentum")
+    # Another number of images or images per step changes the steps per epoch: keep the epochs that are done
+    return state["step"] * steps_per_epoch // saved["steps_per_epoch"]
 
 
 def train(*args, **kwargs):
@@ -351,26 +353,34 @@ def train(*args, **kwargs):
 def _train(dataset, output_dir, output_name, *, blocks_to_swap, network_dim, network_alpha, learning_rate,
           optimizer_type, max_train_epochs, save_every_n_epochs, batch_size, gradient_accumulation_steps, timestep_sampling,
           discrete_flow_shift, lr_scheduler, lr_warmup_steps, max_grad_norm, caption_dropout, ema_decay, seed, save_state_enabled,
-          resume, checkpoint_cpu_offload):
+          resume, state_file, checkpoint_cpu_offload):
     if not output_name or re.search(r'[<>:"/\\|?*]', output_name):
         raise ValueError("output_name must be a plain file name without a path")
     os.makedirs(output_dir, exist_ok=True)
     base_path = os.path.join(output_dir, output_name)
     state_path = base_path + ".state"
-    resuming = resume and os.path.isfile(state_path)
-    if not resuming:
+    load_path = (state_file or state_path) if resume else None
+    if load_path and not os.path.isfile(load_path):
+        raise ValueError(f"resume is on, but there is no training state at {load_path}. Check state_file, or output_name and output_dir if it is empty, or turn resume off to start a new training.")
+    if not load_path or os.path.abspath(load_path) != os.path.abspath(state_path):  # only a run's own state may go on writing its files
         existing = [p for p in [base_path + ".safetensors", state_path] if os.path.isfile(p)]
         existing += glob.glob(glob.escape(base_path) + "-[0-9][0-9][0-9][0-9][0-9][0-9].safetensors")
         if existing:
-            raise ValueError(f"{existing[0]} already exists. Choose another output_name, or enable resume to continue from its state.")
+            raise ValueError(f"{existing[0]} already exists. Choose another output_name, or turn on resume without a state_file to continue that training.")
+
+    state = None
+    if load_path:
+        state = torch.load(load_path, map_location="cpu", weights_only=True)
+        saved = state["settings"]
+        # They are the shape and scale of the trained weights, so they cannot change halfway
+        if (saved["network_dim"], saved["network_alpha"]) != (network_dim, network_alpha):
+            network_dim, network_alpha = saved["network_dim"], saved["network_alpha"]
+            logging.warning(f"[Ideogram LoRA] Continuing with dim {network_dim} and alpha {network_alpha} of the saved state")
 
     items = dataset["items"]
     steps_per_epoch = math.ceil(len(epoch_batches(items, batch_size, seed, 0)) / gradient_accumulation_steps)
     total_steps = steps_per_epoch * max_train_epochs
-    # Everything that decides which images a given step trains on, or the shape of the saved tensors
-    settings = {"network_dim": network_dim, "network_alpha": network_alpha, "optimizer": optimizer_type, "seed": seed,
-                "images": len(items), "batch_size": batch_size, "gradient_accumulation_steps": gradient_accumulation_steps,
-                "ema_decay": ema_decay, "references": "reference" in items[0]}
+    settings = {"network_dim": network_dim, "network_alpha": network_alpha, "optimizer": optimizer_type, "steps_per_epoch": steps_per_epoch}
     metadata = {"format": "pt", "base_model": os.path.basename(dataset["dit_path"]), "ss_network_dim": network_dim,
                 "ss_network_alpha": network_alpha, "ss_learning_rate": learning_rate, "ss_seed": seed,
                 "ss_timestep_sampling": timestep_sampling}
@@ -384,9 +394,13 @@ def _train(dataset, output_dir, output_name, *, blocks_to_swap, network_dim, net
         loras, swapper = prepare_model(model, network_dim, network_alpha, seed, blocks_to_swap, checkpoint_cpu_offload, device)
         params = [p for lora in loras.values() for p in lora.parameters()]
         optimizer = create_optimizer(optimizer_type, params, learning_rate)
-        step, losses, ema = load_state(state_path, loras, optimizer, settings) if resuming else (0, [], {})
+        step, losses, ema = 0, [], {}
+        if state:
+            step, losses = restore_state(state, loras, optimizer, optimizer_type, steps_per_epoch), state["losses"]
+            ema = state["ema"] if ema_decay > 0 else {}
+            state = None  # frees its RAM
         if step >= total_steps:
-            raise ValueError(f"The saved state is already at step {step} of {total_steps}. Increase max_train_epochs to continue.")
+            raise ValueError(f"The saved state already has {step // steps_per_epoch} epochs. max_train_epochs is the total including them, so set it higher to continue.")
         logging.info(f"[Ideogram LoRA] {len(items)} images and {steps_per_epoch} steps per epoch, {total_steps} steps in total, starting at {step}")
 
         ui_progress = comfy.utils.ProgressBar(total_steps)

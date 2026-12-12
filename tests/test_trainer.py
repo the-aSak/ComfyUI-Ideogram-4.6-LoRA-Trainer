@@ -179,7 +179,7 @@ def run_training(path, tmp, name, cancel_at=None, references=False, **overrides)
     settings = dict(blocks_to_swap=2, network_dim=4, network_alpha=2, learning_rate=1e-3, optimizer_type="adamw",
                     max_train_epochs=3, save_every_n_epochs=1, batch_size=2, gradient_accumulation_steps=1, timestep_sampling="ideogram",
                     discrete_flow_shift=2.5, lr_scheduler="cosine", lr_warmup_steps=1, max_grad_norm=1.0, caption_dropout=0.2, ema_decay=0.5, seed=42,
-                    save_state_enabled=True, resume=False, checkpoint_cpu_offload=False)
+                    save_state_enabled=True, resume=False, state_file="", checkpoint_cpu_offload=False)
     settings.update(overrides)
     original_load, original_batch = trainer.load_transformer, trainer.load_batch
     calls = 0
@@ -224,6 +224,31 @@ def test_resume_is_exact_and_protects_files(path, tmp, optimizer, references=Fal
     return full
 
 
+def test_resume_options(path, tmp):
+    def fails(message, name, **kwargs):
+        try:
+            run_training(path, tmp, name, **kwargs)
+        except ValueError as e:
+            assert message in str(e), e
+        else:
+            raise AssertionError(message)
+
+    fails("no training state", "opt_none", resume=True)
+    run_training(path, tmp, "opt_a", max_train_epochs=2)
+    state = str(tmp / "out" / "opt_a.state")
+    fails("already has 2 epochs", "opt_a", resume=True, max_train_epochs=2)
+    fails("already exists", "opt_a", resume=False, state_file=state)
+    other = tmp / "out" / "copy.state"
+    other.write_bytes(Path(state).read_bytes())
+    fails("already exists", "opt_a", resume=True, state_file=str(other))
+    # state_file wins over the name. 2 epochs of 2 steps become 2 epochs of 4 steps, dim 4 stays, the optimizer changes
+    changed = dict(batch_size=1, network_dim=8, network_alpha=8, seed=1, ema_decay=0.0, optimizer_type="adamw8bit" if importlib.util.find_spec("bitsandbytes") else "adamw")
+    lora, losses = run_training(path, tmp, "opt_b", resume=True, state_file=state, **changed)
+    assert len(losses) == 2 * 2 + 4 and not (tmp / "out" / "opt_b-ema.safetensors").exists()
+    sd = load_file(lora)
+    assert sd["diffusion_model.layers.0.attention.o.lora_down.weight"].shape[0] == 4 and sd["diffusion_model.layers.0.attention.o.alpha"] == 2
+
+
 def test_fused_qkv_equals_separate_loras(tmp):
     """The saved 3x rank LoRA is the same weight change as the separate q, k and v LoRAs that were trained."""
     linear = torch.nn.Linear(12, 36, bias=False)
@@ -266,6 +291,8 @@ if __name__ == "__main__":
         print("ok: sigmas and dataset helpers")
         lora = test_resume_is_exact_and_protects_files(path, tmp, "adamw")
         print("ok: resume adamw")
+        test_resume_options(path, tmp)
+        print("ok: resume options")
         test_comfy_loads_every_key(lora)
         test_fused_qkv_equals_separate_loras(tmp)
         print("ok: ComfyUI LoRA loader")

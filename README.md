@@ -37,7 +37,8 @@ Every save and cancelling the queue write `<output_name>.state`, always only the
   if the run had never stopped.
 - `state_file` set to the path of a `.state` file: continues from that file. Unless it is the run's own state, use an
   `output_name` that does not exist yet.
-- `max_train_epochs` is the total including the epochs already trained: 20 trained and 24 set means 4 more.
+- **`max_train_epochs` is the total, not what is added.** Many other trainers add it. Here, 20 trained and 24 set means
+  4 more epochs, not 24.
 - Dim and alpha come from the state. Everything else may be changed, including the images. After changing the optimizer
   it starts without its momentum.
 

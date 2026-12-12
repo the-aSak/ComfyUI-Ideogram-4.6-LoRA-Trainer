@@ -69,7 +69,7 @@ class Ideogram46LoraTrain(io.ComfyNode):
                 io.String.Input("output_dir", default="", tooltip="Empty: ComfyUI's models/loras folder."),
                 io.Int.Input("network_dim", default=32, min=1, max=512, tooltip="LoRA rank of each layer. The official example for one GPU uses 16, Ideogram's own recipe 256."),
                 io.Float.Input("network_alpha", default=32, min=0.01, max=512, step=0.01, tooltip="The LoRA is scaled by alpha / dim."),
-                io.Int.Input("max_train_epochs", default=16, min=1, max=100000, tooltip="Total number of epochs. With resume this includes the epochs that are already trained."),
+                io.Int.Input("max_train_epochs", default=16, min=1, max=100000, tooltip="TOTAL number of epochs, also with resume. Unlike in many other trainers it is not added to the epochs already trained: 20 trained and 24 set here means 4 more, not 24 more."),
                 io.Int.Input("save_every_n_epochs", default=2, min=1, max=100000),
                 io.Float.Input("learning_rate", default=1e-4, min=1e-8, max=1.0, step=1e-8, tooltip="1e-4 is the official example for 4 images per step, 1e-5 Ideogram's recipe for 48 images per step at dim 256."),
                 io.Combo.Input("optimizer", options=["adamw", "adamw8bit"], tooltip="adamw8bit saves about 0.5 GB VRAM at dim 32 and needs bitsandbytes."),
@@ -86,7 +86,7 @@ class Ideogram46LoraTrain(io.ComfyNode):
                 # Not named "seed": the frontend would add a widget that randomizes it after each run, which breaks resuming
                 io.Int.Input("training_seed", default=42, min=0, max=2**32 - 1),
                 io.Boolean.Input("save_state", default=True, tooltip="Saves the latest optimizer state with each LoRA and when cancelled. Needed for resume."),
-                io.Boolean.Input("resume", default=False, tooltip="Continue a training: from state_file, or if that is empty from <output_name>.state in output_dir. Dim and alpha are then taken from the state."),
+                io.Boolean.Input("resume", default=False, tooltip="Continue a training: from state_file, or if that is empty from <output_name>.state in output_dir. Dim and alpha are then taken from the state. max_train_epochs must be higher than the epochs already trained, it is the total."),
                 io.Boolean.Input("checkpoint_cpu_offload", default=False, tooltip="Keeps the activations between blocks in RAM. Saves about 0.9 GB VRAM at 1024 px, slightly slower."),
                 io.String.Input("state_file", default="", tooltip="Only used with resume: full path of a .state file to continue from. Empty: <output_name>.state in output_dir."),
             ],

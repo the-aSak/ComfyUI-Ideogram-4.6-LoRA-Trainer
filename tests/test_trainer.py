@@ -14,6 +14,9 @@ COMFY = PACK.parent.parent
 sys.path[:0] = [str(COMFY), str(PACK.parent)]
 sys.argv = sys.argv[:1]
 
+import json
+
+import comfy_kitchen
 import torch
 from PIL import Image
 from safetensors.torch import load_file, save_file
@@ -32,7 +35,7 @@ DEVICE = torch.device("cuda")
 
 def tiny_model(path):
     """A real Ideogram 4.6 state dict with few layers and a narrow feed-forward."""
-    model = Ideogram4Transformer2DModel(num_layers=LAYERS, intermediate_size=64, ref_in_channels=512, llm_features_dim=32,
+    model = Ideogram4Transformer2DModel(num_layers=LAYERS, intermediate_size=256, ref_in_channels=512, llm_features_dim=32,
                                         dtype=torch.bfloat16, device="cpu", operations=comfy.ops.disable_weight_init)
     generator = torch.Generator().manual_seed(0)
     sd = {k: (torch.randn(v.shape, generator=generator) * 0.02 if v.ndim > 1 else torch.ones(v.shape)).to(v.dtype)
@@ -40,12 +43,24 @@ def tiny_model(path):
     save_file(sd, path)
 
 
+def quantize(path, int8_path):
+    """The tiny model in the layout of ComfyUI's int8_convrot file."""
+    sd = load_file(path)
+    config = json.dumps({"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": 256}).encode()
+    for key in [k for k in sd if k.startswith("layers.") and k.endswith(".weight") and sd[k].ndim == 2]:
+        weight, scale = torch.ops.comfy_kitchen.quantize_int8_convrot_weight(sd[key].cuda().float(), 256)
+        sd[key], sd[key + "_scale"] = weight.cpu(), scale.cpu()
+        sd[key.removesuffix("weight") + "comfy_quant"] = torch.tensor(list(config), dtype=torch.uint8)
+    sd["layers.0.attention.comfy_attention.config"] = torch.tensor(list(b"[]"), dtype=torch.uint8)
+    save_file(sd, int8_path)
+
+
 def load_tiny(path):
     config = trainer.comfy.model_detection.model_config_from_unet
     # The detected config hardcodes the real feed-forward and text widths
     def patched(*args):
         result = config(*args)
-        result.unet_config.update(intermediate_size=64, llm_features_dim=32)
+        result.unet_config.update(intermediate_size=256, llm_features_dim=32)
         return result
     trainer.comfy.model_detection.model_config_from_unet = patched
     try:
@@ -54,9 +69,9 @@ def load_tiny(path):
         trainer.comfy.model_detection.model_config_from_unet = config
 
 
-def gradients(path, swap, fp8=False, offload=False, steps=2):
+def gradients(path, swap, offload=False, steps=2):
     model = load_tiny(path)
-    loras, swapper = trainer.prepare_model(model, 4, 4, 0, swap, fp8, offload, DEVICE)
+    loras, swapper = trainer.prepare_model(model, 4, 4, 0, swap, offload, DEVICE)
     with torch.no_grad():
         for lora in loras.values():
             lora.up.normal_(std=0.01, generator=torch.Generator(DEVICE).manual_seed(1))
@@ -98,12 +113,12 @@ def test_swap_matches_plain_autograd(path):
             assert torch.equal(expected[name], actual[name]), (kwargs, name)
 
 
-def test_fp8_is_close_and_swaps(path):
-    reference, resident, swapped = gradients(path, 0), gradients(path, 0, fp8=True), gradients(path, 3, fp8=True)
+def test_int8_is_close_and_swaps(path, int8_path):
+    reference, resident, swapped = gradients(path, 0), gradients(int8_path, 0), gradients(int8_path, 3)
     for name in reference:
         assert torch.equal(resident[name], swapped[name]), name
     flat = lambda grads: torch.cat([g.flatten() for g in grads.values()])
-    assert torch.cosine_similarity(flat(reference), flat(resident), dim=0) > 0.95
+    assert torch.cosine_similarity(flat(reference), flat(resident), dim=0) > 0.99
 
 
 def test_sigmas():
@@ -146,7 +161,7 @@ def run_training(path, tmp, name, cancel_at=None, **overrides):
         save_file({"data": torch.randn(1, 3 + i, WIDTH, generator=generator).bfloat16()}, item["text"])  # lengths differ: needs the mask
         items.append(item)
     data = {"items": items, "empty": items[0]["text"], "dit_path": path}
-    settings = dict(base_precision="bf16", blocks_to_swap=2, network_dim=4, network_alpha=2, learning_rate=1e-3, optimizer_type="adamw",
+    settings = dict(blocks_to_swap=2, network_dim=4, network_alpha=2, learning_rate=1e-3, optimizer_type="adamw",
                     max_train_epochs=3, save_every_n_epochs=1, batch_size=2, gradient_accumulation_steps=1, timestep_sampling="ideogram",
                     discrete_flow_shift=2.5, lr_scheduler="cosine", lr_warmup_steps=1, max_grad_norm=1.0, caption_dropout=0.2, seed=42,
                     save_state_enabled=True, resume=False, checkpoint_cpu_offload=False)
@@ -208,8 +223,10 @@ if __name__ == "__main__":
         comfy.model_management.in_training = True
         test_swap_matches_plain_autograd(path)
         print("ok: swap gradients are identical to plain autograd")
-        test_fp8_is_close_and_swaps(path)
-        print("ok: fp8")
+        int8_path = str(tmp / "tiny_int8.safetensors")
+        quantize(path, int8_path)
+        test_int8_is_close_and_swaps(path, int8_path)
+        print("ok: int8")
         comfy.model_management.in_training = False
         test_sigmas()
         test_dataset_helpers(tmp)

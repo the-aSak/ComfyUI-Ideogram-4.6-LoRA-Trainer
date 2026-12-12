@@ -14,14 +14,14 @@ From [Ideogram-4.6-dev-Comfy](https://huggingface.co/ideogram-ai/Ideogram-4.6-de
 
 | Folder | File |
 | --- | --- |
-| `models/diffusion_models` | `ideogram_4.6_bf16.safetensors` (also for fp8 training, it is converted while loading) |
+| `models/diffusion_models` | `ideogram_4.6_bf16.safetensors` or `ideogram_4.6_int8_convrot.safetensors` |
 | `models/text_encoders` | `qwen3vl_8b_int8_convrot.safetensors` |
 | `models/vae` | the FLUX.2 VAE |
 
 ## Use
 
-1. Put your images in a folder with one caption file per image (`a.png`, `a.txt`). Plain text works, Ideogram's JSON
-   captions fit the model better.
+1. Put your images in a folder with one caption file per image (`a.png`, `a.txt`). `caption_extension`
+   also offers `.desc`, `.caption` and `.json`. Plain text works, Ideogram's JSON captions fit the model better.
 2. Open `example_workflows/ideogram_4.6_lora_training.json` and set `image_dir` and `output_name`.
 3. Queue it. The first run encodes images and captions into `ideogram46_cache` inside the image folder. Later runs reuse
    that, and only re-encode what changed.
@@ -31,20 +31,19 @@ exactly as if it had never stopped. An existing LoRA is never overwritten by a n
 
 ## VRAM
 
-Measured at 1024 px, dim 32, batch size 1 and `adamw`, with all 34 blocks swapped: 3.6 GB with `fp8_scaled`. With `bf16`
-and 26 swapped blocks it is 7.6 GB. Every block you keep on the GPU adds about 0.53 GB with `bf16` or 0.27 GB with
-`fp8_scaled`.
+Peak measured at 1024 px, dim 32, batch size 1 on an RTX 4070 Ti SUPER. The desktop and browser need some on top.
 
-| If you run out of VRAM | Saves |
-| --- | --- |
-| raise `blocks_to_swap` | see above |
-| `checkpoint_cpu_offload` | about 0.9 GB |
-| `base_precision` `fp8_scaled` | about half of the resident blocks |
-| `optimizer` `adamw8bit` | about 0.5 GB at dim 32, needs `pip install bitsandbytes` |
+| Model | `blocks_to_swap` | `adamw` | `adamw8bit` |
+| --- | --- | --- | --- |
+| bf16 | 20 | 11.2 GB | 10.7 GB |
+| int8_convrot | 0 | 12.1 GB | 11.6 GB |
+| int8_convrot | 34 | 4.2 GB | |
 
-Swapping cost little time on an RTX 4070 Ti SUPER: about 6 s per step whether 26 or 28 blocks were swapped.
+All of these took about 5.5 s per step, so swapping costs next to no time there. Each swapped block saves about 0.53 GB
+with bf16 and 0.27 GB with int8. `checkpoint_cpu_offload` saves about 0.9 GB more. `adamw8bit` needs
+`pip install bitsandbytes`.
 
-With `bf16` the swapped blocks are read through the operating system's file cache, so they need free RAM to be fast but
+The swapped blocks are read through the operating system's file cache, so they need free RAM to be fast but
 do not fail without it.
 
 ## Good to know

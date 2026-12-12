@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from comfy_kitchen.tensor.int8 import _INT8_DEQUANT_DTYPE_TO_CODE
 from safetensors import safe_open
 from safetensors.torch import save_file
 from tqdm.auto import tqdm
@@ -30,7 +31,6 @@ from comfy.ldm.ideogram4.model import Ideogram4Transformer2DModel
 from .dataset import free_memory, load_cached
 
 LORA_TARGETS = ("attention.qkv", "attention.o", "feed_forward.w1", "feed_forward.w2", "feed_forward.w3")
-FP8_MAX = torch.finfo(torch.float8_e4m3fn).max
 
 
 def _pytorch_attention(func, *args, **kwargs):
@@ -56,22 +56,17 @@ class LoRALayer(nn.Module):
         return F.linear(F.linear(x, self.down.to(x.dtype)), self.up.to(x.dtype)) * self.scale
 
 
-def attach_lora(linear, lora):
+def attach_lora(linear, lora=None):
+    """Replaces the forward of a bf16 or int8 ConvRot layer, lora=None only adds the int8 support."""
     def forward(x):
         weight = linear.weight
-        if weight.dtype == torch.float8_e4m3fn:
-            weight = weight.to(x.dtype).mul_(linear.fp8_scale)
-        return F.linear(x, weight) + lora(x)
+        if weight.dtype == torch.int8:
+            weight = torch.ops.comfy_kitchen.dequantize_int8_convrot_weight_dtype(
+                weight, linear.weight_scale, linear.convrot_groupsize, _INT8_DEQUANT_DTYPE_TO_CODE[x.dtype])
+        out = F.linear(x, weight, linear.bias)
+        return out if lora is None else out + lora(x)
 
     linear.forward = forward
-
-
-def quantize_fp8(linear, device):
-    """Per-row scaled fp8. Keeps the result on the CPU."""
-    weight = linear.weight.to(device, torch.float32)
-    scale = weight.abs().amax(dim=1, keepdim=True).clamp_(min=1e-12) / FP8_MAX
-    linear.weight = nn.Parameter((weight / scale).to(torch.float8_e4m3fn).cpu(), requires_grad=False)
-    linear.fp8_scale = nn.Parameter(scale.cpu(), requires_grad=False)
 
 
 class BlockSwapper:
@@ -161,33 +156,43 @@ class BlockCheckpoint(torch.autograd.Function):
 
 
 def load_transformer(path):
-    """The bf16 model on the CPU, its weights memory-mapped from the file, without the cached text projection."""
+    """The bf16 or int8 model on the CPU, its weights memory-mapped from the file, without the cached text projection."""
     sd = {}
     with safe_open(path, framework="pt") as f:
         for key in f.keys():
             sd[key] = f.get_tensor(key)
     if "ref_latent_proj.weight" not in sd:
         raise ValueError(f"{os.path.basename(path)} is not an Ideogram 4.6 model")
-    if sd["layers.0.attention.qkv.weight"].dtype != torch.bfloat16:
-        raise ValueError("Please select the bf16 model. For fp8 training set base_precision to fp8_scaled, it is converted while loading.")
+    quantized = {}
+    for key in [k for k in sd if k.endswith(".comfy_quant")]:
+        quantized[key.removesuffix(".comfy_quant")] = json.loads(sd.pop(key).numpy().tobytes())
+    convrot = all(q.get("format") == "int8_tensorwise" and q.get("convrot") for q in quantized.values())
+    if sd["layers.0.attention.qkv.weight"].dtype != (torch.int8 if quantized else torch.bfloat16) or not convrot:
+        raise ValueError(f"{os.path.basename(path)} has an unsupported format. Use ComfyUI's bf16 or int8_convrot file of Ideogram 4.6.")
+    scales = {name: sd.pop(f"{name}.weight_scale") for name in quantized}
+    sd = {k: v for k, v in sd.items() if not k.endswith(".comfy_attention.config")}  # selects an attention for inference
     config = comfy.model_detection.model_config_from_unet(sd, "").unet_config
     model = Ideogram4Transformer2DModel(**{**config, "dtype": torch.bfloat16}, device="meta", operations=comfy.ops.disable_weight_init)
     for name in ("llm_cond_norm", "llm_cond_proj"):
         setattr(model, name, nn.Identity())
         sd = {k: v for k, v in sd.items() if not k.startswith(name)}
+    model.requires_grad_(False)  # before loading, int8 parameters cannot require gradients
     model.load_state_dict(sd, strict=True, assign=True)
-    return model.requires_grad_(False)
+    for name, config in quantized.items():
+        linear = model.get_submodule(name)
+        linear.weight_scale = nn.Parameter(scales[name], requires_grad=False)
+        linear.convrot_groupsize = config["convrot_groupsize"]
+        attach_lora(linear)
+    return model
 
 
-def prepare_model(model, rank, alpha, seed, blocks_to_swap, fp8, cpu_offload, device):
+def prepare_model(model, rank, alpha, seed, blocks_to_swap, cpu_offload, device):
     """Adds LoRA, checkpointing and block swap. Returns ({module name: LoRALayer}, BlockSwapper)."""
     generator = torch.Generator().manual_seed(seed)
     loras = {}
     for i, block in enumerate(model.layers):
         for target in LORA_TARGETS:
             linear = block.get_submodule(target)
-            if fp8:
-                quantize_fp8(linear, device)
             loras[f"layers.{i}.{target}"] = lora = LoRALayer(linear, rank, alpha, device, generator)
             attach_lora(linear, lora)
 
@@ -312,7 +317,7 @@ def train(*args, **kwargs):
         free_memory()
 
 
-def _train(dataset, output_dir, output_name, *, base_precision, blocks_to_swap, network_dim, network_alpha, learning_rate,
+def _train(dataset, output_dir, output_name, *, blocks_to_swap, network_dim, network_alpha, learning_rate,
           optimizer_type, max_train_epochs, save_every_n_epochs, batch_size, gradient_accumulation_steps, timestep_sampling,
           discrete_flow_shift, lr_scheduler, lr_warmup_steps, max_grad_norm, caption_dropout, seed, save_state_enabled,
           resume, checkpoint_cpu_offload):
@@ -344,8 +349,7 @@ def _train(dataset, output_dir, output_name, *, base_precision, blocks_to_swap, 
     comfy.model_management.in_training = True
     try:
         model = load_transformer(dataset["dit_path"])
-        loras, swapper = prepare_model(model, network_dim, network_alpha, seed, blocks_to_swap, base_precision == "fp8_scaled",
-                                       checkpoint_cpu_offload, device)
+        loras, swapper = prepare_model(model, network_dim, network_alpha, seed, blocks_to_swap, checkpoint_cpu_offload, device)
         params = [p for lora in loras.values() for p in lora.parameters()]
         optimizer = create_optimizer(optimizer_type, params, learning_rate)
         step, losses = load_state(state_path, loras, optimizer, settings) if resuming else (0, [])
@@ -383,8 +387,8 @@ def _train(dataset, output_dir, output_name, *, base_precision, blocks_to_swap, 
                 progress.update(1)
                 progress.set_postfix(loss=f"{sum(losses[-50:]) / len(losses[-50:]):.4f}", epoch=epoch + 1)
                 ui_progress.update_absolute(step, total_steps)
-                if step == first_step + 1:
-                    logging.info(f"[Ideogram LoRA] Peak VRAM after the first step: {torch.cuda.max_memory_allocated(device) / 1024**3:.2f} GB "
+                if step == first_step + 2:  # the optimizer state exists only from the second step on
+                    logging.info(f"[Ideogram LoRA] Peak VRAM: {torch.cuda.max_memory_allocated(device) / 1024**3:.2f} GB "
                                  f"({torch.cuda.max_memory_reserved(device) / 1024**3:.2f} GB reserved)")
 
                 if step % steps_per_epoch == 0:

@@ -1,0 +1,158 @@
+{
+ "last_node_id": 3,
+ "last_link_id": 2,
+ "nodes": [
+  {
+   "id": 1,
+   "type": "Ideogram46LoraDataset",
+   "pos": [
+    0,
+    0
+   ],
+   "size": [
+    460,
+    300
+   ],
+   "flags": {},
+   "order": 0,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "dataset",
+     "type": "IDEOGRAM46_DATASET",
+     "links": [
+      1
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "Ideogram46LoraDataset"
+   },
+   "widgets_values": [
+    "C:/path/to/my_dataset",
+    ".txt",
+    1024,
+    1,
+    false,
+    "ideogram_4.6_bf16.safetensors",
+    "qwen3vl_8b_int8_convrot.safetensors",
+    "flux_2_ae.safetensors"
+   ]
+  },
+  {
+   "id": 2,
+   "type": "Ideogram46LoraTrain",
+   "pos": [
+    520,
+    0
+   ],
+   "size": [
+    420,
+    660
+   ],
+   "flags": {},
+   "order": 1,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "dataset",
+     "type": "IDEOGRAM46_DATASET",
+     "link": 1
+    }
+   ],
+   "outputs": [
+    {
+     "name": "lora_path",
+     "type": "STRING",
+     "links": null
+    },
+    {
+     "name": "loss_map",
+     "type": "LOSS_MAP",
+     "links": [
+      2
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "Ideogram46LoraTrain"
+   },
+   "widgets_values": [
+    "my_ideogram_lora",
+    "",
+    32,
+    32,
+    16,
+    2,
+    0.0001,
+    "adamw",
+    "bf16",
+    20,
+    1,
+    1,
+    "ideogram",
+    2.5,
+    "constant",
+    0,
+    1.0,
+    0.0,
+    42,
+    true,
+    false,
+    false
+   ]
+  },
+  {
+   "id": 3,
+   "type": "LossGraphNode",
+   "pos": [
+    1000,
+    0
+   ],
+   "size": [
+    420,
+    320
+   ],
+   "flags": {},
+   "order": 2,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "loss",
+     "type": "LOSS_MAP",
+     "link": 2
+    }
+   ],
+   "outputs": [],
+   "properties": {
+    "Node name for S&R": "LossGraphNode"
+   },
+   "widgets_values": [
+    "loss_graph"
+   ]
+  }
+ ],
+ "links": [
+  [
+   1,
+   1,
+   0,
+   2,
+   0,
+   "IDEOGRAM46_DATASET"
+  ],
+  [
+   2,
+   2,
+   1,
+   3,
+   0,
+   "LOSS_MAP"
+  ]
+ ],
+ "groups": [],
+ "config": {},
+ "extra": {},
+ "version": 0.4
+}

@@ -1,0 +1,225 @@
+"""Needs a CUDA GPU (a few hundred MB) but no model files. From the ComfyUI folder:
+
+    ..\\python_embeded\\python.exe -s custom_nodes\\ComfyUI-Ideogram-LoRA-Trainer\\tests\\test_trainer.py
+"""
+
+import importlib
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+PACK = Path(__file__).resolve().parent.parent
+COMFY = PACK.parent.parent
+sys.path[:0] = [str(COMFY), str(PACK.parent)]
+sys.argv = sys.argv[:1]
+
+import torch
+from PIL import Image
+from safetensors.torch import load_file, save_file
+
+import comfy.lora
+import comfy.model_management
+import comfy.ops
+from comfy.ldm.ideogram4.model import Ideogram4Transformer2DModel
+
+trainer = importlib.import_module(f"{PACK.name}.trainer")
+dataset = importlib.import_module(f"{PACK.name}.dataset")
+
+WIDTH, LAYERS = 4608, 5  # head size and head count are fixed by ComfyUI's model config
+DEVICE = torch.device("cuda")
+
+
+def tiny_model(path):
+    """A real Ideogram 4.6 state dict with few layers and a narrow feed-forward."""
+    model = Ideogram4Transformer2DModel(num_layers=LAYERS, intermediate_size=64, ref_in_channels=512, llm_features_dim=32,
+                                        dtype=torch.bfloat16, device="cpu", operations=comfy.ops.disable_weight_init)
+    generator = torch.Generator().manual_seed(0)
+    sd = {k: (torch.randn(v.shape, generator=generator) * 0.02 if v.ndim > 1 else torch.ones(v.shape)).to(v.dtype)
+          for k, v in model.state_dict().items()}
+    save_file(sd, path)
+
+
+def load_tiny(path):
+    config = trainer.comfy.model_detection.model_config_from_unet
+    # The detected config hardcodes the real feed-forward and text widths
+    def patched(*args):
+        result = config(*args)
+        result.unet_config.update(intermediate_size=64, llm_features_dim=32)
+        return result
+    trainer.comfy.model_detection.model_config_from_unet = patched
+    try:
+        return trainer.load_transformer(path)
+    finally:
+        trainer.comfy.model_detection.model_config_from_unet = config
+
+
+def gradients(path, swap, fp8=False, offload=False, steps=2):
+    model = load_tiny(path)
+    loras, swapper = trainer.prepare_model(model, 4, 4, 0, swap, fp8, offload, DEVICE)
+    with torch.no_grad():
+        for lora in loras.values():
+            lora.up.normal_(std=0.01, generator=torch.Generator(DEVICE).manual_seed(1))
+    generator = torch.Generator().manual_seed(2)
+    for _ in range(steps):  # the second step starts with the slots still filled from the first
+        latents, text = torch.randn(1, 128, 6, 4, generator=generator), torch.randn(1, 7, WIDTH, generator=generator)
+        trainer.compute_loss(model, latents, text, None, "ideogram", 1.0, generator, DEVICE).backward()
+    swapper.close()
+    return {f"{n}.{p}": t.grad.clone() for n, lora in loras.items() for p, t in lora.named_parameters()}
+
+
+def plain_gradients(path, steps=2):
+    """Reference without checkpointing or swapping."""
+    model = load_tiny(path)
+    generator = torch.Generator().manual_seed(0)
+    loras = {}
+    for i, block in enumerate(model.layers):
+        for target in trainer.LORA_TARGETS:
+            linear = block.get_submodule(target)
+            loras[f"layers.{i}.{target}"] = lora = trainer.LoRALayer(linear, 4, 4, DEVICE, generator)
+            trainer.attach_lora(linear, lora)
+    model.to(DEVICE)
+    with torch.no_grad():
+        for lora in loras.values():
+            lora.up.normal_(std=0.01, generator=torch.Generator(DEVICE).manual_seed(1))
+    generator = torch.Generator().manual_seed(2)
+    for _ in range(steps):
+        latents, text = torch.randn(1, 128, 6, 4, generator=generator), torch.randn(1, 7, WIDTH, generator=generator)
+        trainer.compute_loss(model, latents, text, None, "ideogram", 1.0, generator, DEVICE).backward()
+    return {f"{n}.{p}": t.grad.clone() for n, lora in loras.items() for p, t in lora.named_parameters()}
+
+
+def test_swap_matches_plain_autograd(path):
+    expected = plain_gradients(path)
+    assert all(g.abs().sum() > 0 for g in expected.values())
+    for kwargs in ({"swap": 0}, {"swap": 1}, {"swap": 2}, {"swap": 3, "offload": True}, {"swap": LAYERS}):
+        actual = gradients(path, **kwargs)
+        for name in expected:
+            assert torch.equal(expected[name], actual[name]), (kwargs, name)
+
+
+def test_fp8_is_close_and_swaps(path):
+    reference, resident, swapped = gradients(path, 0), gradients(path, 0, fp8=True), gradients(path, 3, fp8=True)
+    for name in reference:
+        assert torch.equal(resident[name], swapped[name]), name
+    flat = lambda grads: torch.cat([g.flatten() for g in grads.values()])
+    assert torch.cosine_similarity(flat(reference), flat(resident), dim=0) > 0.95
+
+
+def test_sigmas():
+    generator = torch.Generator().manual_seed(0)
+    # Median of the official schedule at 1024 px: sigmoid(1 + 0.5 * ln 4)
+    median = trainer.sample_sigmas(100_000, 1024**2, "ideogram", 1.0, generator).median().item()
+    assert abs(median - torch.tensor(1 + 0.5 * 1.3862944).sigmoid().item()) < 0.01
+    assert abs(trainer.sample_sigmas(100_000, 1024**2, "shift", 2.5, generator).median().item() - 2.5 / 3.5) < 0.01
+
+
+def test_dataset_helpers(tmp):
+    assert dataset.bucket_size(1000, 1000, 1024, False) == (1024, 1024)
+    assert dataset.bucket_size(512, 512, 1024, True) == (512, 512)
+    width, height = dataset.bucket_size(1920, 1080, 1024, False)
+    assert width % 32 == height % 32 == 0 and abs(width * height / 1024**2 - 1) < 0.05
+    folder = tmp / "images"
+    folder.mkdir()
+    Image.new("RGB", (8, 8)).save(folder / "a.png")
+    try:
+        dataset.find_images(str(folder), ".txt")
+        raise AssertionError("a missing caption must be reported")
+    except ValueError as e:
+        assert "a.png" in str(e)
+    (folder / "a.txt").write_text("Größe", encoding="utf-8")
+    assert dataset.find_images(str(folder), ".txt") == [(str(folder / "a.png"), "Größe")]
+
+    items = [{"size": (1, 1), "n": i} for i in range(5)] + [{"size": (2, 2), "n": i} for i in range(5, 8)]
+    batches = trainer.epoch_batches(items, 2, 42, 3)
+    assert batches == trainer.epoch_batches(items, 2, 42, 3) != trainer.epoch_batches(items, 2, 42, 4)
+    assert sorted(i["n"] for b in batches for i in b) == list(range(8))
+    assert all(len({i["size"] for i in b}) == 1 for b in batches)
+
+
+def run_training(path, tmp, name, cancel_at=None, **overrides):
+    generator = torch.Generator().manual_seed(5)
+    items = []
+    for i in range(4):
+        item = {"size": (64, 96), "latent": str(tmp / f"l{i}.safetensors"), "text": str(tmp / f"t{i}.safetensors")}
+        save_file({"data": torch.randn(1, 128, 6, 4, generator=generator)}, item["latent"])
+        save_file({"data": torch.randn(1, 3 + i, WIDTH, generator=generator).bfloat16()}, item["text"])  # lengths differ: needs the mask
+        items.append(item)
+    data = {"items": items, "empty": items[0]["text"], "dit_path": path}
+    settings = dict(base_precision="bf16", blocks_to_swap=2, network_dim=4, network_alpha=2, learning_rate=1e-3, optimizer_type="adamw",
+                    max_train_epochs=3, save_every_n_epochs=1, batch_size=2, gradient_accumulation_steps=1, timestep_sampling="ideogram",
+                    discrete_flow_shift=2.5, lr_scheduler="cosine", lr_warmup_steps=1, max_grad_norm=1.0, caption_dropout=0.2, seed=42,
+                    save_state_enabled=True, resume=False, checkpoint_cpu_offload=False)
+    settings.update(overrides)
+    original_load, original_batch = trainer.load_transformer, trainer.load_batch
+    calls = 0
+
+    def load_batch(*args):
+        nonlocal calls
+        calls += 1
+        if calls == cancel_at:
+            raise comfy.model_management.InterruptProcessingException()
+        return original_batch(*args)
+
+    trainer.load_batch = load_batch
+    trainer.load_transformer = lambda p: (setattr(trainer, "load_transformer", original_load), load_tiny(p))[1]
+    try:
+        return trainer.train(data, str(tmp / "out"), name, **settings)
+    finally:
+        trainer.load_transformer, trainer.load_batch = original_load, original_batch
+
+
+def test_resume_is_exact_and_protects_files(path, tmp, optimizer):
+    prefix = optimizer
+    full, losses = run_training(path, tmp, f"{prefix}_full", optimizer_type=optimizer)
+    assert len(losses) == 6 and sorted(p.name for p in (tmp / "out").glob(f"{prefix}_full*")) == [
+        f"{prefix}_full-000001.safetensors", f"{prefix}_full-000002.safetensors", f"{prefix}_full.safetensors", f"{prefix}_full.state"]
+    try:
+        run_training(path, tmp, f"{prefix}_part", cancel_at=4, optimizer_type=optimizer)
+        raise AssertionError("must be cancelled")
+    except comfy.model_management.InterruptProcessingException:
+        pass
+    try:
+        run_training(path, tmp, f"{prefix}_part", optimizer_type=optimizer)
+        raise AssertionError("a fresh run must not overwrite an earlier one")
+    except ValueError as e:
+        assert "already exists" in str(e)
+    part, part_losses = run_training(path, tmp, f"{prefix}_part", resume=True, optimizer_type=optimizer)
+    assert part_losses == losses
+    a, b = load_file(full), load_file(part)
+    assert a.keys() == b.keys() and all(torch.equal(a[k], b[k]) for k in a)
+    return full
+
+
+def test_comfy_loads_every_key(lora_path):
+    """The saved names map onto ComfyUI's Ideogram model the way its LoRA loader maps them."""
+    sd = load_file(lora_path)
+    key_map = {k[:-len(".lora_up.weight")]: k[:-len(".lora_up.weight")] + ".weight" for k in sd if k.endswith(".lora_up.weight")}
+    assert len(key_map) == LAYERS * len(trainer.LORA_TARGETS)
+    patches = comfy.lora.load_lora(sd, key_map)
+    assert len(patches) == len(key_map)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        tmp = Path(tmp)
+        path = str(tmp / "tiny.safetensors")
+        tiny_model(path)
+        comfy.model_management.in_training = True
+        test_swap_matches_plain_autograd(path)
+        print("ok: swap gradients are identical to plain autograd")
+        test_fp8_is_close_and_swaps(path)
+        print("ok: fp8")
+        comfy.model_management.in_training = False
+        test_sigmas()
+        test_dataset_helpers(tmp)
+        print("ok: sigmas and dataset helpers")
+        lora = test_resume_is_exact_and_protects_files(path, tmp, "adamw")
+        print("ok: resume adamw")
+        test_comfy_loads_every_key(lora)
+        print("ok: ComfyUI LoRA loader")
+        if importlib.util.find_spec("bitsandbytes"):
+            test_resume_is_exact_and_protects_files(path, tmp, "adamw8bit")
+            print("ok: resume adamw8bit")
+        else:
+            print("skipped: adamw8bit, bitsandbytes is not installed")

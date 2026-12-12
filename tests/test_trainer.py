@@ -78,7 +78,8 @@ def gradients(path, swap, offload=False, steps=2):
     generator = torch.Generator().manual_seed(2)
     for _ in range(steps):  # the second step starts with the slots still filled from the first
         latents, text = torch.randn(1, 128, 6, 4, generator=generator), torch.randn(1, 7, WIDTH, generator=generator)
-        trainer.compute_loss(model, latents, text, None, "ideogram", 1.0, generator, DEVICE).backward()
+        reference = torch.randn(1, 128, 4, 6, generator=generator)
+        trainer.compute_loss(model, latents, text, None, reference, "ideogram", 1.0, generator, DEVICE).backward()
     swapper.close()
     return {f"{n}.{p}": t.grad.clone() for n, lora in loras.items() for p, t in lora.named_parameters()}
 
@@ -91,7 +92,7 @@ def plain_gradients(path, steps=2):
     for i, block in enumerate(model.layers):
         for target in trainer.LORA_TARGETS:
             linear = block.get_submodule(target)
-            loras[f"layers.{i}.{target}"] = lora = trainer.LoRALayer(linear, 4, 4, DEVICE, generator)
+            loras[f"layers.{i}.{target}"] = lora = trainer.LoRALayer(linear, 4, 4, DEVICE, generator, parts=3 if target == "attention.qkv" else 1)
             trainer.attach_lora(linear, lora)
     model.to(DEVICE)
     with torch.no_grad():
@@ -100,7 +101,8 @@ def plain_gradients(path, steps=2):
     generator = torch.Generator().manual_seed(2)
     for _ in range(steps):
         latents, text = torch.randn(1, 128, 6, 4, generator=generator), torch.randn(1, 7, WIDTH, generator=generator)
-        trainer.compute_loss(model, latents, text, None, "ideogram", 1.0, generator, DEVICE).backward()
+        reference = torch.randn(1, 128, 4, 6, generator=generator)
+        trainer.compute_loss(model, latents, text, None, reference, "ideogram", 1.0, generator, DEVICE).backward()
     return {f"{n}.{p}": t.grad.clone() for n, lora in loras.items() for p, t in lora.named_parameters()}
 
 
@@ -143,7 +145,17 @@ def test_dataset_helpers(tmp):
     except ValueError as e:
         assert "a.png" in str(e)
     (folder / "a.txt").write_text("Größe", encoding="utf-8")
-    assert dataset.find_images(str(folder), ".txt") == [(str(folder / "a.png"), "Größe")]
+    pairs = dataset.find_images(str(folder), ".txt")
+    assert pairs == [(str(folder / "a.png"), "Größe")]
+    before = tmp / "before"
+    before.mkdir()
+    try:
+        dataset.find_references(pairs, str(before))
+        raise AssertionError("a missing reference must be reported")
+    except ValueError as e:
+        assert "no reference image" in str(e)
+    Image.new("RGB", (8, 8)).save(before / "a.jpg")
+    assert dataset.find_references(pairs, str(before)) == [str(before / "a.jpg")]
 
     items = [{"size": (1, 1), "n": i} for i in range(5)] + [{"size": (2, 2), "n": i} for i in range(5, 8)]
     batches = trainer.epoch_batches(items, 2, 42, 3)
@@ -152,18 +164,21 @@ def test_dataset_helpers(tmp):
     assert all(len({i["size"] for i in b}) == 1 for b in batches)
 
 
-def run_training(path, tmp, name, cancel_at=None, **overrides):
+def run_training(path, tmp, name, cancel_at=None, references=False, **overrides):
     generator = torch.Generator().manual_seed(5)
     items = []
     for i in range(4):
         item = {"size": (64, 96), "latent": str(tmp / f"l{i}.safetensors"), "text": str(tmp / f"t{i}.safetensors")}
         save_file({"data": torch.randn(1, 128, 6, 4, generator=generator)}, item["latent"])
         save_file({"data": torch.randn(1, 3 + i, WIDTH, generator=generator).bfloat16()}, item["text"])  # lengths differ: needs the mask
+        if references:
+            item["reference"] = str(tmp / f"r{i}.safetensors")
+            save_file({"data": torch.randn(1, 128, 4, 6, generator=generator)}, item["reference"])
         items.append(item)
     data = {"items": items, "empty": items[0]["text"], "dit_path": path}
     settings = dict(blocks_to_swap=2, network_dim=4, network_alpha=2, learning_rate=1e-3, optimizer_type="adamw",
                     max_train_epochs=3, save_every_n_epochs=1, batch_size=2, gradient_accumulation_steps=1, timestep_sampling="ideogram",
-                    discrete_flow_shift=2.5, lr_scheduler="cosine", lr_warmup_steps=1, max_grad_norm=1.0, caption_dropout=0.2, seed=42,
+                    discrete_flow_shift=2.5, lr_scheduler="cosine", lr_warmup_steps=1, max_grad_norm=1.0, caption_dropout=0.2, ema_decay=0.5, seed=42,
                     save_state_enabled=True, resume=False, checkpoint_cpu_offload=False)
     settings.update(overrides)
     original_load, original_batch = trainer.load_transformer, trainer.load_batch
@@ -184,26 +199,44 @@ def run_training(path, tmp, name, cancel_at=None, **overrides):
         trainer.load_transformer, trainer.load_batch = original_load, original_batch
 
 
-def test_resume_is_exact_and_protects_files(path, tmp, optimizer):
-    prefix = optimizer
-    full, losses = run_training(path, tmp, f"{prefix}_full", optimizer_type=optimizer)
+def test_resume_is_exact_and_protects_files(path, tmp, optimizer, references=False):
+    prefix = f"{optimizer}_{references}"
+    full, losses = run_training(path, tmp, f"{prefix}_full", optimizer_type=optimizer, references=references)
     assert len(losses) == 6 and sorted(p.name for p in (tmp / "out").glob(f"{prefix}_full*")) == [
-        f"{prefix}_full-000001.safetensors", f"{prefix}_full-000002.safetensors", f"{prefix}_full.safetensors", f"{prefix}_full.state"]
+        f"{prefix}_full-000001-ema.safetensors", f"{prefix}_full-000001.safetensors", f"{prefix}_full-000002-ema.safetensors",
+        f"{prefix}_full-000002.safetensors", f"{prefix}_full-ema.safetensors", f"{prefix}_full.safetensors", f"{prefix}_full.state"]
     try:
-        run_training(path, tmp, f"{prefix}_part", cancel_at=4, optimizer_type=optimizer)
+        run_training(path, tmp, f"{prefix}_part", cancel_at=4, optimizer_type=optimizer, references=references)
         raise AssertionError("must be cancelled")
     except comfy.model_management.InterruptProcessingException:
         pass
     try:
-        run_training(path, tmp, f"{prefix}_part", optimizer_type=optimizer)
+        run_training(path, tmp, f"{prefix}_part", optimizer_type=optimizer, references=references)
         raise AssertionError("a fresh run must not overwrite an earlier one")
     except ValueError as e:
         assert "already exists" in str(e)
-    part, part_losses = run_training(path, tmp, f"{prefix}_part", resume=True, optimizer_type=optimizer)
+    part, part_losses = run_training(path, tmp, f"{prefix}_part", resume=True, optimizer_type=optimizer, references=references)
     assert part_losses == losses
-    a, b = load_file(full), load_file(part)
-    assert a.keys() == b.keys() and all(torch.equal(a[k], b[k]) for k in a)
+    for suffix in ("", "-ema"):
+        a, b = (load_file(p.removesuffix(".safetensors") + suffix + ".safetensors") for p in (full, part))
+        assert a.keys() == b.keys() and all(torch.equal(a[k], b[k]) for k in a)
+    assert not torch.equal(load_file(full)["diffusion_model.layers.0.attention.o.lora_up.weight"], a["diffusion_model.layers.0.attention.o.lora_up.weight"])
     return full
+
+
+def test_fused_qkv_equals_separate_loras(tmp):
+    """The saved 3x rank LoRA is the same weight change as the separate q, k and v LoRAs that were trained."""
+    linear = torch.nn.Linear(12, 36, bias=False)
+    lora = trainer.LoRALayer(linear, 2, 1, "cpu", torch.Generator().manual_seed(0), parts=3)
+    with torch.no_grad():
+        lora.up.copy_(torch.randint(-3, 4, lora.up.shape))
+        lora.down.copy_(torch.randint(-3, 4, lora.down.shape))  # whole numbers survive bf16
+    path = str(tmp / "qkv.safetensors")
+    trainer.save_lora({"x": lora}, path, 1, {"format": "pt"})
+    sd = load_file(path)
+    up, down, alpha = (sd[f"diffusion_model.x.{k}"].float() for k in ("lora_up.weight", "lora_down.weight", "alpha"))
+    x = torch.randn(5, 12)
+    assert torch.allclose(x @ (up @ down * alpha / down.shape[0]).T, lora(x), atol=1e-5)
 
 
 def test_comfy_loads_every_key(lora_path):
@@ -234,7 +267,10 @@ if __name__ == "__main__":
         lora = test_resume_is_exact_and_protects_files(path, tmp, "adamw")
         print("ok: resume adamw")
         test_comfy_loads_every_key(lora)
+        test_fused_qkv_equals_separate_loras(tmp)
         print("ok: ComfyUI LoRA loader")
+        test_resume_is_exact_and_protects_files(path, tmp, "adamw", references=True)
+        print("ok: edit pairs")
         if importlib.util.find_spec("bitsandbytes"):
             test_resume_is_exact_and_protects_files(path, tmp, "adamw8bit")
             print("ok: resume adamw8bit")

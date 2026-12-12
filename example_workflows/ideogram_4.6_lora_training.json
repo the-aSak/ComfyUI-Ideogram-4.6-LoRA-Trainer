@@ -37,7 +37,8 @@
     false,
     "ideogram_4.6_bf16.safetensors",
     "qwen3vl_8b_int8_convrot.safetensors",
-    "flux_2_ae.safetensors"
+    "flux_2_ae.safetensors",
+    ""
    ]
   },
   {
@@ -89,12 +90,13 @@
     "adamw",
     20,
     1,
-    1,
+    4,
     "ideogram",
     2.5,
     "constant",
     0,
     1.0,
+    0.1,
     0.0,
     42,
     true,

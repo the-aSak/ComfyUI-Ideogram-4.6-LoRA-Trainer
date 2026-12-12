@@ -1,6 +1,7 @@
 """LoRA training loop for Ideogram 4.6 on ComfyUI's own model code.
 
-Noise schedule, target and defaults follow diffusers' train_dreambooth_lora_ideogram4_6.py. There is deliberately
+Schedule, target, optimizer and LoRA layers follow Ideogram's own recipe (ideogram-oss/ideogram4.6, examples/lora_training)
+for diffusers' train_dreambooth_lora_ideogram4_6.py. The README lists every default and its source. There is deliberately
 no autocast: Ideogram's forward is corrupted by it, so the inputs are cast to bf16 explicitly instead.
 """
 
@@ -42,18 +43,21 @@ TRANSFORMER_OPTIONS = {"optimized_attention_override": _pytorch_attention}
 
 
 class LoRALayer(nn.Module):
-    def __init__(self, linear, rank, alpha, device, generator):
+    """LoRA on one layer, or with parts=3 separate ones for the q, k and v that ComfyUI fuses into one layer."""
+    def __init__(self, linear, rank, alpha, device, generator, parts=1):
         super().__init__()
         out_features, in_features = linear.weight.shape
-        down = torch.empty(rank, in_features)
-        nn.init.kaiming_uniform_(down, a=math.sqrt(5), generator=generator)
+        down = torch.randn(parts * rank, in_features, generator=generator) / rank  # peft's "gaussian" init
         # fp32: small updates round away in bf16
         self.down = nn.Parameter(down.to(device))
         self.up = nn.Parameter(torch.zeros(out_features, rank, device=device))
         self.scale = alpha / rank
+        self.parts = parts
 
     def forward(self, x):
-        return F.linear(F.linear(x, self.down.to(x.dtype)), self.up.to(x.dtype)) * self.scale
+        hidden = F.linear(x, self.down.to(x.dtype)).chunk(self.parts, dim=-1)
+        ups = self.up.to(x.dtype).chunk(self.parts)
+        return torch.cat([F.linear(h, up) for h, up in zip(hidden, ups)], dim=-1) * self.scale
 
 
 def attach_lora(linear, lora=None):
@@ -193,7 +197,7 @@ def prepare_model(model, rank, alpha, seed, blocks_to_swap, cpu_offload, device)
     for i, block in enumerate(model.layers):
         for target in LORA_TARGETS:
             linear = block.get_submodule(target)
-            loras[f"layers.{i}.{target}"] = lora = LoRALayer(linear, rank, alpha, device, generator)
+            loras[f"layers.{i}.{target}"] = lora = LoRALayer(linear, rank, alpha, device, generator, parts=3 if target == "attention.qkv" else 1)
             attach_lora(linear, lora)
 
     swapper = BlockSwapper(model.layers, blocks_to_swap, device)
@@ -237,25 +241,40 @@ def epoch_batches(items, batch_size, seed, epoch):
     return batches
 
 
-def load_batch(batch, empty_text, caption_dropout, generator):
+def split_batch(batch, caption_dropout, generator):
+    """[(items, dropped)], one entry per forward. Dropped samples lose their caption and reference."""
+    drop = (torch.rand(len(batch), generator=generator) < caption_dropout).tolist()
+    if batch[0].get("reference"):
+        # One by one: the model places references after the padded caption, so a shorter caption would shift its reference
+        return [([item], dropped) for item, dropped in zip(batch, drop)]
+    groups = [([item for item, d in zip(batch, drop) if d == dropped], dropped) for dropped in (False, True)]
+    return [group for group in groups if group[0]]
+
+
+def load_batch(batch, empty_text):
+    """(latents, text, mask, reference), with empty_text instead of caption and reference if it is given."""
     latents = torch.cat([load_cached(item["latent"]) for item in batch])
-    drop = torch.rand(len(batch), generator=generator) < caption_dropout
-    texts = [load_cached(empty_text if d else item["text"])[0] for item, d in zip(batch, drop)]
+    reference = load_cached(batch[0]["reference"]) if empty_text is None and batch[0].get("reference") else None
+    texts = [load_cached(empty_text or item["text"])[0] for item in batch]
     lengths = [len(t) for t in texts]
     mask = None
     if min(lengths) != max(lengths):
         mask = (torch.arange(max(lengths))[None] < torch.tensor(lengths)[:, None]).long()
-    return latents, nn.utils.rnn.pad_sequence(texts, batch_first=True), mask
+    return latents, nn.utils.rnn.pad_sequence(texts, batch_first=True), mask, reference
 
 
-def compute_loss(model, latents, text, mask, timestep_sampling, shift, generator, device):
+def compute_loss(model, latents, text, mask, reference, timestep_sampling, shift, generator, device):
     noise = torch.randn(latents.shape, generator=generator).to(device)
     sigmas = sample_sigmas(len(latents), latents.shape[-2] * latents.shape[-1] * 256, timestep_sampling, shift, generator).to(device)
     latents = latents.to(device, torch.float32)
     noisy = torch.lerp(latents, noise, sigmas.view(-1, 1, 1, 1))
     prediction = model(noisy.to(torch.bfloat16), sigmas, context=text.to(device, torch.bfloat16),
-                       attention_mask=None if mask is None else mask.to(device), transformer_options=TRANSFORMER_OPTIONS)
+                       attention_mask=None if mask is None else mask.to(device), transformer_options=TRANSFORMER_OPTIONS,
+                       ref_latents=None if reference is None else [reference.to(device, torch.bfloat16)])
     return F.mse_loss(prediction.float(), noise - latents)  # ComfyUI's sign: noise - data
+
+
+ADAMW = {"betas": (0.9, 0.95), "eps": 1e-15, "weight_decay": 0.0}
 
 
 def create_optimizer(name, params, lr):
@@ -264,8 +283,8 @@ def create_optimizer(name, params, lr):
             import bitsandbytes
         except ImportError:
             raise ImportError("adamw8bit needs bitsandbytes in ComfyUI's Python: python_embeded\\python.exe -m pip install bitsandbytes") from None
-        return bitsandbytes.optim.AdamW8bit(params, lr=lr)
-    return torch.optim.AdamW(params, lr=lr, fused=True)
+        return bitsandbytes.optim.AdamW8bit(params, lr=lr, **ADAMW)
+    return torch.optim.AdamW(params, lr=lr, fused=True, **ADAMW)
 
 
 def lr_factor(step, total_steps, scheduler, warmup_steps):
@@ -276,20 +295,32 @@ def lr_factor(step, total_steps, scheduler, warmup_steps):
     return 1.0
 
 
-def save_lora(loras, path, alpha, metadata):
+@torch.no_grad()
+def update_ema(ema, loras, decay):
+    """Moving average of the LoRA weights, kept in RAM. Starts from the weights after the first step, without warmup."""
+    for name, lora in loras.items():
+        for key, param in lora.named_parameters():
+            param, key = param.detach().to("cpu", copy=True), f"{name}.{key}"
+            ema[key] = ema[key].lerp_(param, 1 - decay) if key in ema else param
+
+
+def save_lora(loras, path, alpha, metadata, ema=None):
     sd = {}
     for name, lora in loras.items():
         prefix = f"diffusion_model.{name}"
-        sd[f"{prefix}.lora_down.weight"] = lora.down.detach().to("cpu", torch.bfloat16)
-        sd[f"{prefix}.lora_up.weight"] = lora.up.detach().to("cpu", torch.bfloat16)
-        sd[f"{prefix}.alpha"] = torch.tensor(float(alpha))
+        down, up = (ema[f"{name}.down"], ema[f"{name}.up"]) if ema else (lora.down.detach(), lora.up.detach())
+        # ComfyUI only knows the fused qkv. Its exact equivalent is one LoRA of 3x the rank with a block-diagonal up
+        up = torch.block_diag(*up.chunk(lora.parts))
+        sd[f"{prefix}.lora_down.weight"] = down.to("cpu", torch.bfloat16)
+        sd[f"{prefix}.lora_up.weight"] = up.to("cpu", torch.bfloat16)
+        sd[f"{prefix}.alpha"] = torch.tensor(float(alpha * lora.parts))
     save_file(sd, path + ".tmp", metadata={k: str(v) for k, v in metadata.items()})
     os.replace(path + ".tmp", path)
     logging.info(f"[Ideogram LoRA] Saved {path}")
 
 
-def save_state(path, loras, optimizer, step, settings, losses):
-    state = {"loras": {k: v.state_dict() for k, v in loras.items()}, "optimizer": optimizer.state_dict(),
+def save_state(path, loras, optimizer, ema, step, settings, losses):
+    state = {"loras": {k: v.state_dict() for k, v in loras.items()}, "optimizer": optimizer.state_dict(), "ema": ema,
              "step": step, "settings": settings, "losses": losses}
     torch.save(state, path + ".tmp")
     os.replace(path + ".tmp", path)
@@ -304,7 +335,7 @@ def load_state(path, loras, optimizer, settings):
     for name, lora in loras.items():
         lora.load_state_dict(state["loras"][name])
     optimizer.load_state_dict(state["optimizer"])
-    return state["step"], state["losses"]
+    return state["step"], state["losses"], state["ema"]
 
 
 def train(*args, **kwargs):
@@ -319,7 +350,7 @@ def train(*args, **kwargs):
 
 def _train(dataset, output_dir, output_name, *, blocks_to_swap, network_dim, network_alpha, learning_rate,
           optimizer_type, max_train_epochs, save_every_n_epochs, batch_size, gradient_accumulation_steps, timestep_sampling,
-          discrete_flow_shift, lr_scheduler, lr_warmup_steps, max_grad_norm, caption_dropout, seed, save_state_enabled,
+          discrete_flow_shift, lr_scheduler, lr_warmup_steps, max_grad_norm, caption_dropout, ema_decay, seed, save_state_enabled,
           resume, checkpoint_cpu_offload):
     if not output_name or re.search(r'[<>:"/\\|?*]', output_name):
         raise ValueError("output_name must be a plain file name without a path")
@@ -338,7 +369,8 @@ def _train(dataset, output_dir, output_name, *, blocks_to_swap, network_dim, net
     total_steps = steps_per_epoch * max_train_epochs
     # Everything that decides which images a given step trains on, or the shape of the saved tensors
     settings = {"network_dim": network_dim, "network_alpha": network_alpha, "optimizer": optimizer_type, "seed": seed,
-                "images": len(items), "batch_size": batch_size, "gradient_accumulation_steps": gradient_accumulation_steps}
+                "images": len(items), "batch_size": batch_size, "gradient_accumulation_steps": gradient_accumulation_steps,
+                "ema_decay": ema_decay, "references": "reference" in items[0]}
     metadata = {"format": "pt", "base_model": os.path.basename(dataset["dit_path"]), "ss_network_dim": network_dim,
                 "ss_network_alpha": network_alpha, "ss_learning_rate": learning_rate, "ss_seed": seed,
                 "ss_timestep_sampling": timestep_sampling}
@@ -352,7 +384,7 @@ def _train(dataset, output_dir, output_name, *, blocks_to_swap, network_dim, net
         loras, swapper = prepare_model(model, network_dim, network_alpha, seed, blocks_to_swap, checkpoint_cpu_offload, device)
         params = [p for lora in loras.values() for p in lora.parameters()]
         optimizer = create_optimizer(optimizer_type, params, learning_rate)
-        step, losses = load_state(state_path, loras, optimizer, settings) if resuming else (0, [])
+        step, losses, ema = load_state(state_path, loras, optimizer, settings) if resuming else (0, [], {})
         if step >= total_steps:
             raise ValueError(f"The saved state is already at step {step} of {total_steps}. Increase max_train_epochs to continue.")
         logging.info(f"[Ideogram LoRA] {len(items)} images and {steps_per_epoch} steps per epoch, {total_steps} steps in total, starting at {step}")
@@ -370,10 +402,12 @@ def _train(dataset, output_dir, output_name, *, blocks_to_swap, network_dim, net
                 generator = torch.Generator().manual_seed((seed * 1_000_003 + step) % 2**63)
                 loss_sum = 0.0
                 for batch in batches:
-                    latents, text, mask = load_batch(batch, dataset["empty"], caption_dropout, generator)
-                    loss = compute_loss(model, latents, text, mask, timestep_sampling, discrete_flow_shift, generator, device) / len(batches)
-                    loss.backward()
-                    loss_sum += loss.item()
+                    for group, dropped in split_batch(batch, caption_dropout, generator):
+                        inputs = load_batch(group, dataset["empty"] if dropped else None)
+                        loss = compute_loss(model, *inputs, timestep_sampling, discrete_flow_shift, generator, device)
+                        loss = loss * len(group) / len(batch) / len(batches)
+                        loss.backward()
+                        loss_sum += loss.item()
                 if not math.isfinite(loss_sum):
                     raise RuntimeError(f"Loss is {loss_sum} at step {step + 1}, stopping before it damages the LoRA")
                 if max_grad_norm > 0:
@@ -382,6 +416,8 @@ def _train(dataset, output_dir, output_name, *, blocks_to_swap, network_dim, net
                     group["lr"] = learning_rate * lr_factor(step, total_steps, lr_scheduler, lr_warmup_steps)
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
+                if ema_decay > 0:
+                    update_ema(ema, loras, ema_decay)
                 step += 1
                 losses.append(loss_sum)
                 progress.update(1)
@@ -396,13 +432,16 @@ def _train(dataset, output_dir, output_name, *, blocks_to_swap, network_dim, net
                     last = step == total_steps
                     if last or done % save_every_n_epochs == 0:
                         path = f"{base_path}.safetensors" if last else f"{base_path}-{done:06d}.safetensors"
-                        save_lora(loras, path, network_alpha, {**metadata, "ss_epoch": done, "ss_steps": step})
+                        info = {**metadata, "ss_epoch": done, "ss_steps": step}
+                        save_lora(loras, path, network_alpha, info)
+                        if ema:
+                            save_lora(loras, path.removesuffix(".safetensors") + "-ema.safetensors", network_alpha, info, ema)
                         if save_state_enabled:
-                            save_state(state_path, loras, optimizer, step, settings, losses)
+                            save_state(state_path, loras, optimizer, ema, step, settings, losses)
         except comfy.model_management.InterruptProcessingException:
             # Cancelling never happens inside optimizer.step(), so the weights are those of the last finished step
             if save_state_enabled and step > first_step:
-                save_state(state_path, loras, optimizer, step, settings, losses)
+                save_state(state_path, loras, optimizer, ema, step, settings, losses)
             raise
         finally:
             progress.close()

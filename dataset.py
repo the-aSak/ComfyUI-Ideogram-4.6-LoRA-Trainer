@@ -55,6 +55,27 @@ def find_images(image_dir, caption_extension):
     return pairs
 
 
+def find_references(pairs, reference_dir):
+    """The reference image of the same name for every image."""
+    if not os.path.isdir(reference_dir):
+        raise ValueError(f"reference_dir does not exist: {reference_dir}")
+    by_stem = {}
+    for name in sorted(os.listdir(reference_dir)):
+        stem, ext = os.path.splitext(name)
+        if ext.lower() in IMAGE_EXTENSIONS:
+            by_stem[stem] = os.path.join(reference_dir, name)
+    stems = [os.path.splitext(os.path.basename(path))[0] for path, _ in pairs]
+    missing = [stem for stem in stems if stem not in by_stem]
+    if missing:
+        raise ValueError(f"{len(missing)} image(s) have no reference image in {reference_dir}, e.g. {', '.join(missing[:5])}")
+    return [by_stem[stem] for stem in stems]
+
+
+def _image_size(path, resolution, no_upscale):
+    with Image.open(path) as image:
+        return bucket_size(*ImageOps.exif_transpose(image).size, resolution, no_upscale)
+
+
 def _file_id(path):
     stat = os.stat(path)
     return f"{os.path.basename(path)}|{stat.st_size}|{stat.st_mtime_ns}"
@@ -123,22 +144,29 @@ def free_memory():
     comfy.model_management.soft_empty_cache()
 
 
-def prepare_dataset(image_dir, caption_extension, resolution, num_repeats, no_upscale, dit_path, text_encoder_path, vae_path):
+def prepare_dataset(image_dir, caption_extension, reference_dir, resolution, num_repeats, no_upscale, dit_path, text_encoder_path, vae_path):
     pairs = find_images(image_dir, caption_extension)
+    references = find_references(pairs, reference_dir) if reference_dir else [None] * len(pairs)
     cache_dir = os.path.join(image_dir, CACHE_DIR)
     os.makedirs(cache_dir, exist_ok=True)
     text_key = (_file_id(text_encoder_path), _file_id(dit_path))
 
     empty = _cache_path(cache_dir, "empty", "text", "", *text_key)
     items, latent_todo, text_todo = [], [], [("", empty)]
-    for image_path, caption in pairs:
+    for (image_path, caption), reference_path in zip(pairs, references):
         stem = os.path.splitext(os.path.basename(image_path))[0]
-        with Image.open(image_path) as image:
-            size = bucket_size(*ImageOps.exif_transpose(image).size, resolution, no_upscale)
+        size = _image_size(image_path, resolution, no_upscale)
         latent = _cache_path(cache_dir, stem, "latent", _file_id(image_path), size, _file_id(vae_path))
         text = _cache_path(cache_dir, stem, "text", caption, *text_key)
-        items.append({"latent": latent, "text": text, "size": size})
+        item = {"latent": latent, "text": text, "size": size}
         latent_todo.append((image_path, size, latent))
+        if reference_path:
+            # Same resizing as the target, so a pair of the same shape stays aligned
+            reference_size = _image_size(reference_path, resolution, no_upscale)
+            reference = _cache_path(cache_dir, stem, "reference", _file_id(reference_path), reference_size, _file_id(vae_path))
+            item.update(reference=reference, reference_size=reference_size)
+            latent_todo.append((reference_path, reference_size, reference))
+        items.append(item)
         text_todo.append((caption, text))
 
     latent_todo = [t for t in latent_todo if not os.path.isfile(t[-1])]

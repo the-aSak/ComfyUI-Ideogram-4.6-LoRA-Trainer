@@ -37,7 +37,7 @@
     false,
     "ideogram_4.6_bf16.safetensors",
     "qwen3vl_8b_int8_convrot.safetensors",
-    "flux_2_ae.safetensors",
+    "flux2-vae.safetensors",
     ""
    ]
   },

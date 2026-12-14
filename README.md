@@ -12,8 +12,8 @@ LoRAs load in ComfyUI's normal LoRA loader.
 
 > [!NOTE]
 > **Pre-release.** So far tested only in short runs on a few generated images. 75 steps were enough to teach a new
-> subject. Edit training had only begun to show its effect after 60 steps. Nobody has trained a LoRA on a real dataset
-> with it yet.
+> subject. Edit training had only begun to show its effect after 60 steps. The first run on a real dataset failed because
+> `adamw8bit` was broken before v0.2.2. Do not use or resume LoRAs trained with it in an earlier version.
 
 ## Requirements
 
@@ -184,7 +184,7 @@ For LoRAs from edit training, connect the image to edit through ComfyUI's `Refer
 | `max_train_epochs` | 16 | Total number of epochs |
 | `save_every_n_epochs` | 2 | How often the LoRA is saved |
 | `learning_rate` | 0.0001 | |
-| `optimizer` | `adamw` | `adamw8bit` saves about 0.5 GB VRAM at dim 32 and needs `bitsandbytes` |
+| `optimizer` | `adamw` | `adamw8bit` saves about 0.5 GB VRAM at dim 32 and needs `bitsandbytes`. One more swapped block saves as much |
 | `blocks_to_swap` | 20 | How many of the 34 model blocks stay in RAM, see [VRAM](#vram) |
 | `batch_size` | 1 | Images processed at the same time. Higher values need more VRAM |
 | `gradient_accumulation_steps` | 4 | Batches per optimizer step |
@@ -250,7 +250,15 @@ The shift is 0.5 x ln(pixels / 512²) in all three. Dim 32, 16 epochs and the au
 The official recipe trains square images.
 
 On a small test model in fp32, loss and gradients match the official diffusers code to within rounding, with and without a
-reference image.
+reference image. `adamw8bit` uses epsilon 1e-8, because it cannot work with 1e-15.
+
+## Is it learning?
+
+- **The loss curve says little.** It mostly shows which noise levels were drawn, so it stays noisy and looks flat even when
+  training works. Values around 0.5 to 1.5 are normal.
+- **Test the first saved LoRAs.** Set `save_every_n_epochs` to 1 and cancel after a few epochs. Images made with that LoRA
+  must still look normal. Then turn on `resume` and let it continue.
+- **The trainer stops by itself** with an error if the LoRA weights diverge.
 
 ## Good to know
 

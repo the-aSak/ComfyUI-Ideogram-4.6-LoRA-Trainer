@@ -249,6 +249,31 @@ def test_resume_options(path, tmp):
     assert sd["diffusion_model.layers.0.attention.o.lora_down.weight"].shape[0] == 4 and sd["diffusion_model.layers.0.attention.o.alpha"] == 2
 
 
+def test_diverged_weights_stop_the_run(path, tmp):
+    original, original_factor = trainer.create_optimizer, trainer.lr_factor
+    trainer.create_optimizer = lambda name, params, lr: torch.optim.SGD(params, maximize=True)
+    trainer.lr_factor = lambda *args: 1e12
+    try:
+        run_training(path, tmp, "diverged")
+        raise AssertionError("diverged weights must stop the run")
+    except RuntimeError as e:
+        assert "diverged at step 1" in str(e), e
+    finally:
+        trainer.create_optimizer, trainer.lr_factor = original, original_factor
+    assert not list((tmp / "out").glob("diverged*"))
+
+
+def test_adamw8bit_keeps_small_gradients_small():
+    generator = torch.Generator("cuda").manual_seed(0)
+    sizes = torch.logspace(-8, -5, 4608, device="cuda")[torch.randperm(4608, generator=generator, device="cuda")][:, None]
+    param = torch.nn.Parameter(torch.zeros(4608, 32, device="cuda"))
+    optimizer = trainer.create_optimizer("adamw8bit", [param], 1e-4)
+    for _ in range(20):
+        param.grad = torch.randn(param.shape, generator=generator, device="cuda") * sizes
+        optimizer.step()
+    assert param.detach().abs().max() < 0.1
+
+
 def test_fused_qkv_equals_separate_loras(tmp):
     """The saved 3x rank LoRA is the same weight change as the separate q, k and v LoRAs that were trained."""
     linear = torch.nn.Linear(12, 36, bias=False)
@@ -293,12 +318,16 @@ if __name__ == "__main__":
         print("ok: resume adamw")
         test_resume_options(path, tmp)
         print("ok: resume options")
+        test_diverged_weights_stop_the_run(path, tmp)
+        print("ok: diverged weights stop the run")
         test_comfy_loads_every_key(lora)
         test_fused_qkv_equals_separate_loras(tmp)
         print("ok: ComfyUI LoRA loader")
         test_resume_is_exact_and_protects_files(path, tmp, "adamw", references=True)
         print("ok: edit pairs")
         if importlib.util.find_spec("bitsandbytes"):
+            test_adamw8bit_keeps_small_gradients_small()
+            print("ok: adamw8bit keeps small gradients small")
             test_resume_is_exact_and_protects_files(path, tmp, "adamw8bit")
             print("ok: resume adamw8bit")
         else:

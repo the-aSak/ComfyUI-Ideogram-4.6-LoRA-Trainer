@@ -283,8 +283,18 @@ def create_optimizer(name, params, lr):
             import bitsandbytes
         except ImportError:
             raise ImportError("adamw8bit needs bitsandbytes in ComfyUI's Python: python_embeded\\python.exe -m pip install bitsandbytes") from None
-        return bitsandbytes.optim.AdamW8bit(params, lr=lr, **ADAMW)
+        return bitsandbytes.optim.AdamW8bit(params, lr=lr, **{**ADAMW, "eps": 1e-8})  # small moments are stored as 0, dividing them by 1e-15 wrecks the LoRA
     return torch.optim.AdamW(params, lr=lr, fused=True, **ADAMW)
+
+
+def check_weights(loras, step, learning_rate):
+    """Stops a run whose optimizer has diverged. The loss alone hides that, it stays near 1 to 2."""
+    largest = max(torch._foreach_norm([lora.up.detach() for lora in loras.values()], float("inf"))).item()
+    # Adam moves a weight by about the learning rate per step at most, and "up" starts at zero
+    if not largest <= 1 + 2 * learning_rate * step:
+        raise RuntimeError(f"The LoRA weights have diverged at step {step} (largest value {largest:.3g}), so it would only produce "
+                           "noise. Nothing was saved for this step. Start again with a lower learning_rate or with optimizer adamw. "
+                           "Do not resume from this run's state if it was trained with adamw8bit before v0.2.2.")
 
 
 def lr_factor(step, total_steps, scheduler, warmup_steps):
@@ -433,6 +443,7 @@ def _train(dataset, output_dir, output_name, *, blocks_to_swap, network_dim, net
                 if ema_decay > 0:
                     update_ema(ema, loras, ema_decay)
                 step += 1
+                check_weights(loras, step, learning_rate)
                 losses.append(loss_sum)
                 progress.update(1)
                 progress.set_postfix(loss=f"{sum(losses[-50:]) / len(losses[-50:]):.4f}", epoch=epoch + 1)

@@ -21,7 +21,7 @@ From [Ideogram-4.6-dev-Comfy](https://huggingface.co/ideogram-ai/Ideogram-4.6-de
 
 ## Use
 
-1. Put your images in a folder with one caption file per image (`a.png`, `a.txt`). `caption_extension`
+1. Put your images in a folder with one caption file per image (`a.jpg`, `a.txt`). Images can be `.png`, `.jpg`, `.jpeg`, `.webp` or `.bmp`, also mixed. `caption_extension`
    also offers `.desc`, `.caption` and `.json`. Plain text works, Ideogram's JSON captions fit the model better.
 2. Open `example_workflows/ideogram_4.6_lora_training.json` and set `image_dir` and `output_name`.
 3. Queue it. The first run encodes images and captions into `ideogram46_cache` inside the image folder. Later runs reuse

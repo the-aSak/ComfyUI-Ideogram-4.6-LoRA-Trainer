@@ -22,7 +22,7 @@ class Ideogram46LoraDataset(io.ComfyNode):
             category="model/training/ideogram 4.6",
             description="Encodes a folder of images and captions once and caches the result in a subfolder of it. The text encoder and VAE are unloaded again before training starts.",
             inputs=[
-                io.String.Input("image_dir", tooltip="Folder with images and one caption file of the same name per image."),
+                io.String.Input("image_dir", tooltip="Folder with images (.png, .jpg, .jpeg, .webp or .bmp, also mixed) and one caption file of the same name per image."),
                 io.Combo.Input("caption_extension", options=[".txt", ".desc", ".caption", ".json"], tooltip="Plain text or Ideogram's JSON captions, which the model was trained on."),
                 io.Int.Input("resolution", default=1024, min=256, max=2048, step=32, tooltip="Images keep their aspect ratio and are scaled to about resolution x resolution pixels."),
                 io.Int.Input("num_repeats", default=1, min=1, max=1000, tooltip="How often each image is used per epoch."),

@@ -90,6 +90,7 @@ class Ideogram46LoraTrain(io.ComfyNode):
                 io.Boolean.Input("resume", default=False, tooltip="Continue a training: from state_file, or if that is empty from <output_name>.state in output_dir. Dim and alpha are then taken from the state. max_train_epochs must be higher than the epochs already trained, it is the total."),
                 io.Boolean.Input("checkpoint_cpu_offload", default=False, tooltip="Keeps the activations between blocks in RAM. Saves about 0.9 GB VRAM at 1024 px, slightly slower."),
                 io.String.Input("state_file", default="", tooltip="Only used with resume: full path of a .state file to continue from. Empty: <output_name>.state in output_dir."),
+                io.Combo.Input("training_adapter", options=["none"] + folder_paths.get_filename_list("loras"), default="none", tooltip="A training adapter from models/loras keeps the LoRA working at 12 steps without CFG. It sits under the LoRA while training and is not saved in it. Recommended for Ideogram 4.6 dev."),
             ],
             outputs=[
                 io.String.Output(display_name="lora_path"),
@@ -98,13 +99,14 @@ class Ideogram46LoraTrain(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, dataset, output_name, output_dir, optimizer, training_seed, save_state, state_file, **settings):
+    def execute(cls, dataset, output_name, output_dir, optimizer, training_seed, save_state, state_file, training_adapter, **settings):
         # ComfyUI runs nodes in inference mode, whose tensors cannot be trained on
         with torch.inference_mode(False), torch.enable_grad():
             path, losses = train(
                 dataset, output_dir.strip() or folder_paths.get_folder_paths("loras")[0], output_name.strip(),
                 optimizer_type=optimizer, seed=training_seed, save_state_enabled=save_state,
                 state_file=state_file.strip().strip('"'), **settings,
+                training_adapter="" if training_adapter == "none" else folder_paths.get_full_path_or_raise("loras", training_adapter),
             )
         return io.NodeOutput(path, {"loss": losses})
 

@@ -19,10 +19,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 from comfy_kitchen.tensor.int8 import _INT8_DEQUANT_DTYPE_TO_CODE
 from safetensors import safe_open
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 from tqdm.auto import tqdm
 
 import comfy.ldm.modules.attention
+import comfy.lora
 import comfy.model_detection
 import comfy.model_management
 import comfy.ops
@@ -60,14 +61,20 @@ class LoRALayer(nn.Module):
         return torch.cat([F.linear(h, up) for h, up in zip(hidden, ups)], dim=-1) * self.scale
 
 
-def attach_lora(linear, lora=None):
-    """Replaces the forward of a bf16 or int8 ConvRot layer, lora=None only adds the int8 support."""
+def attach_lora(linear, lora=None, adapter=None):
+    """Replaces the forward of a bf16 or int8 ConvRot layer, lora=None only adds the int8 support.
+
+    adapter is a frozen (down, up, scale) under the trained LoRA, such as a training adapter for the distilled model.
+    """
     def forward(x):
         weight = linear.weight
         if weight.dtype == torch.int8:
             weight = torch.ops.comfy_kitchen.dequantize_int8_convrot_weight_dtype(
                 weight, linear.weight_scale, linear.convrot_groupsize, _INT8_DEQUANT_DTYPE_TO_CODE[x.dtype])
         out = F.linear(x, weight, linear.bias)
+        if adapter is not None:
+            down, up, scale = adapter
+            out = out + F.linear(F.linear(x, down), up) * scale
         return out if lora is None else out + lora(x)
 
     linear.forward = forward
@@ -190,15 +197,39 @@ def load_transformer(path):
     return model
 
 
-def prepare_model(model, rank, alpha, seed, blocks_to_swap, cpu_offload, device):
-    """Adds LoRA, checkpointing and block swap. Returns ({module name: LoRALayer}, BlockSwapper)."""
+def load_adapter(path, model, device):
+    """{module name: (down, up, scale)} of a LoRA file in any of the key formats ComfyUI's LoRA loader reads."""
+    key_map = {}
+    for name, module in model.named_modules():
+        if isinstance(module, nn.Linear):
+            for key in (f"diffusion_model.{name}", f"lora_unet_{name.replace('.', '_')}", f"transformer.{name}"):
+                key_map[key] = name
+    sd = load_file(path)
+    patches = comfy.lora.load_lora(sd, key_map, log_missing=False)
+    layers = {k.rsplit(".", 2)[0] for k in sd if k.endswith((".lora_down.weight", ".lora_A.weight"))}
+    if not layers or len(patches) != len(layers):
+        raise ValueError(f"{os.path.basename(path)} does not fit Ideogram 4.6: {len(layers) - len(patches)} of its {len(layers)} layers are unknown")
+    adapter = {}
+    for name, patch in patches.items():
+        up, down, alpha = patch.weights[:3]
+        scale = alpha / down.shape[0] if alpha is not None else 1.0
+        adapter[name] = (down.to(device, torch.bfloat16), up.to(device, torch.bfloat16), scale)
+    logging.info(f"[Ideogram LoRA] Training adapter {os.path.basename(path)} on {len(adapter)} layers, it is not saved with the LoRA")
+    return adapter
+
+
+def prepare_model(model, rank, alpha, seed, blocks_to_swap, cpu_offload, device, adapter=None):
+    """Adds LoRA, the frozen adapter, checkpointing and block swap. Returns ({module name: LoRALayer}, BlockSwapper)."""
     generator = torch.Generator().manual_seed(seed)
+    adapter = dict(adapter or {})
     loras = {}
     for i, block in enumerate(model.layers):
         for target in LORA_TARGETS:
             linear = block.get_submodule(target)
             loras[f"layers.{i}.{target}"] = lora = LoRALayer(linear, rank, alpha, device, generator, parts=3 if target == "attention.qkv" else 1)
-            attach_lora(linear, lora)
+            attach_lora(linear, lora, adapter.pop(f"layers.{i}.{target}", None))
+    for name, layer in adapter.items():
+        attach_lora(model.get_submodule(name), None, layer)
 
     swapper = BlockSwapper(model.layers, blocks_to_swap, device)
     for name, child in model.named_children():
@@ -363,7 +394,7 @@ def train(*args, **kwargs):
 def _train(dataset, output_dir, output_name, *, blocks_to_swap, network_dim, network_alpha, learning_rate,
           optimizer_type, max_train_epochs, save_every_n_epochs, batch_size, gradient_accumulation_steps, timestep_sampling,
           discrete_flow_shift, lr_scheduler, lr_warmup_steps, max_grad_norm, caption_dropout, ema_decay, seed, save_state_enabled,
-          resume, state_file, checkpoint_cpu_offload):
+          resume, state_file, checkpoint_cpu_offload, training_adapter=""):
     if not output_name or re.search(r'[<>:"/\\|?*]', output_name):
         raise ValueError("output_name must be a plain file name without a path")
     os.makedirs(output_dir, exist_ok=True)
@@ -393,7 +424,7 @@ def _train(dataset, output_dir, output_name, *, blocks_to_swap, network_dim, net
     settings = {"network_dim": network_dim, "network_alpha": network_alpha, "optimizer": optimizer_type, "steps_per_epoch": steps_per_epoch}
     metadata = {"format": "pt", "base_model": os.path.basename(dataset["dit_path"]), "ss_network_dim": network_dim,
                 "ss_network_alpha": network_alpha, "ss_learning_rate": learning_rate, "ss_seed": seed,
-                "ss_timestep_sampling": timestep_sampling}
+                "ss_timestep_sampling": timestep_sampling, "training_adapter": os.path.basename(training_adapter)}
 
     device = comfy.model_management.get_torch_device()
     torch.cuda.reset_peak_memory_stats(device)
@@ -401,7 +432,8 @@ def _train(dataset, output_dir, output_name, *, blocks_to_swap, network_dim, net
     comfy.model_management.in_training = True
     try:
         model = load_transformer(dataset["dit_path"])
-        loras, swapper = prepare_model(model, network_dim, network_alpha, seed, blocks_to_swap, checkpoint_cpu_offload, device)
+        adapter = load_adapter(training_adapter, model, device) if training_adapter else None
+        loras, swapper = prepare_model(model, network_dim, network_alpha, seed, blocks_to_swap, checkpoint_cpu_offload, device, adapter)
         params = [p for lora in loras.values() for p in lora.parameters()]
         optimizer = create_optimizer(optimizer_type, params, learning_rate)
         step, losses, ema = 0, [], {}

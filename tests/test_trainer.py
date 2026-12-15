@@ -274,6 +274,46 @@ def test_adamw8bit_keeps_small_gradients_small():
     assert param.detach().abs().max() < 0.1
 
 
+def test_training_adapter(path, tmp):
+    """Both key formats of the published adapters act like their weights merged into the model."""
+    generator = torch.Generator().manual_seed(4)
+    plain = load_tiny(path)
+    deltas, kohya, peft = {}, {}, {}
+    for name, module in plain.named_modules():
+        if name.startswith("layers.") and isinstance(module, torch.nn.Linear) and name.endswith(("qkv", ".o", "w2", "adaln_modulation")):
+            out_features, in_features = module.weight.shape
+            down, up = torch.randn(4, in_features, generator=generator) * 0.02, torch.randn(out_features, 4, generator=generator) * 0.02
+            deltas[name] = (up @ down * 2).bfloat16()  # kohya alpha 8 / rank 4, peft without alpha gets the same through up
+            kohya[f"lora_unet_{name.replace('.', '_')}.lora_down.weight"], kohya[f"lora_unet_{name.replace('.', '_')}.lora_up.weight"] = down.bfloat16(), up.bfloat16()
+            kohya[f"lora_unet_{name.replace('.', '_')}.alpha"] = torch.tensor(8.0)
+            peft[f"diffusion_model.{name}.lora_A.weight"], peft[f"diffusion_model.{name}.lora_B.weight"] = down.bfloat16(), (up * 2).bfloat16()
+    for module_name, delta in deltas.items():
+        module = plain.get_submodule(module_name)
+        module.weight.data = (module.weight.float() + delta.float()).bfloat16()
+    trainer.prepare_model(plain, 4, 4, 0, 0, False, DEVICE)
+    generator = torch.Generator().manual_seed(2)
+    inputs = (torch.randn(1, 128, 6, 4, generator=generator), torch.randn(1, 7, WIDTH, generator=generator))
+    def run(model):
+        with torch.no_grad():
+            return model(inputs[0].to(DEVICE, torch.bfloat16), torch.tensor([0.6], device=DEVICE), context=inputs[1].to(DEVICE, torch.bfloat16),
+                         attention_mask=None, transformer_options=trainer.TRANSFORMER_OPTIONS).float()
+    expected = run(plain)
+    for name, sd in (("kohya", kohya), ("peft", peft)):
+        save_file(sd, str(tmp / f"adapter_{name}.safetensors"))
+        model = load_tiny(path)
+        trainer.prepare_model(model, 4, 4, 0, 0, False, DEVICE, trainer.load_adapter(str(tmp / f"adapter_{name}.safetensors"), model, DEVICE))
+        error = (run(model) - expected).norm() / expected.norm()
+        assert error < 0.02, (name, error)
+    save_file({"lora_unet_nothing_here.lora_down.weight": torch.zeros(4, 4), "lora_unet_nothing_here.lora_up.weight": torch.zeros(4, 4)}, str(tmp / "wrong.safetensors"))
+    try:
+        trainer.load_adapter(str(tmp / "wrong.safetensors"), load_tiny(path), DEVICE)
+        raise AssertionError("an adapter for another model must be refused")
+    except ValueError as e:
+        assert "does not fit" in str(e)
+    lora, _ = run_training(path, tmp, "with_adapter", training_adapter=str(tmp / "adapter_kohya.safetensors"), max_train_epochs=1)
+    assert all("adaln" not in k for k in load_file(lora)) and len(load_file(lora)) == LAYERS * len(trainer.LORA_TARGETS) * 3
+
+
 def test_fused_qkv_equals_separate_loras(tmp):
     """The saved 3x rank LoRA is the same weight change as the separate q, k and v LoRAs that were trained."""
     linear = torch.nn.Linear(12, 36, bias=False)
@@ -343,6 +383,8 @@ if __name__ == "__main__":
         test_resume_options(path, tmp)
         print("ok: resume options")
         test_diverged_weights_stop_the_run(path, tmp)
+        test_training_adapter(path, tmp)
+        print("ok: training adapter")
         print("ok: diverged weights stop the run")
         test_comfy_loads_every_key(lora)
         test_fused_qkv_equals_separate_loras(tmp)

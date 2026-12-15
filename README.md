@@ -200,6 +200,7 @@ For LoRAs from edit training, connect the image to edit through ComfyUI's `Refer
 | `resume` | off | Continue an earlier run |
 | `checkpoint_cpu_offload` | off | Saves about 0.9 GB more VRAM at 1024 px, slightly slower |
 | `state_file` | empty | State to resume from. Empty: the one that belongs to `output_name` |
+| `training_adapter` | `none` | A [training adapter](#training-adapter) from `models/loras`. Recommended |
 
 ## VRAM
 
@@ -260,6 +261,22 @@ reference image. `adamw8bit` uses epsilon 1e-8, because it cannot work with 1e-1
   must still look normal. Then turn on `resume` and let it continue.
 - **Single epochs vary a lot.** Judge each with several seeds, and try [averaging](#averaging-epochs) the good range.
 - **The trainer stops by itself** with an error if the LoRA weights diverge.
+
+## Training adapter
+
+Ideogram 4.6 dev is distilled to generate in 12 steps without CFG. Training slowly undoes that, so LoRAs trained without
+help give broken faces and text at 12 steps, and only look right with CFG 3 and 48 steps. A training adapter prevents
+this: it sits frozen under your LoRA while training and is not saved in it. Use your LoRA alone when generating.
+
+Two adapters exist. Put one into `models/loras` and select it as `training_adapter`:
+
+| Adapter | Size |
+| --- | --- |
+| [`fizgig_ideogram_4.6_training_adapter_v2.safetensors`](https://huggingface.co/ShootTheSound/Fizgig-Ideogram-4.6-Training-Adapter) | 21 MB |
+| [`ideogram46_training_adapter_v1.safetensors`](https://huggingface.co/ostris/ideogram_4_training_adapter) by ostris | 212 MB |
+
+In a test with 4 images and 80 steps, both kept backgrounds sharp and learned the subject faster than training without
+one. Neither was clearly better.
 
 ## Averaging epochs
 

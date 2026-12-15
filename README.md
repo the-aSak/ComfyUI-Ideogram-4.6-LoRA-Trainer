@@ -129,7 +129,7 @@ steps = images x num_repeats x max_train_epochs / (batch_size x gradient_accumul
 
 **Tested result:** a person LoRA from 110 diverse synthetic images, trained for 36 epochs with the default settings
 and the Fizgig adapter, gave excellent results. That is 3960 images seen, or about 1000 steps, and took about 7 hours on an
-RTX 4070 Ti SUPER at 1024 px.
+RTX 4070 Ti SUPER at 1024 px, approximately 6 seconds per image seen. 
 
 For comparison, the official diffusers example for one GPU trains 500 steps of 4 images, which is 2000 images seen.
 Save often and compare the epochs, because the right length depends on the dataset.
@@ -281,7 +281,7 @@ reference image. `adamw8bit` uses epsilon 1e-8, because it cannot work with 1e-1
 
 - **The loss curve says little.** It mostly shows which noise levels were drawn, so it stays noisy and looks flat even when
   training works. Values around 0.5 to 1.5 are normal.
-- **Test the first saved LoRAs.** Set `save_every_n_epochs` to 1 and cancel after a few epochs. Images made with that LoRA
+- **Test the first saved LoRAs.** Set `save_every_n_epochs` to 1 or 2 and cancel after a few epochs. Images made with that LoRA
   must still look normal. Then turn on `resume` and let it continue.
 - **Judge each epoch with several seeds.** Without a [training adapter](#training-adapter), single epochs vary a lot.
 - **The trainer stops by itself** with an error if the LoRA weights diverge.
@@ -292,7 +292,7 @@ Ideogram 4.6 dev is distilled to generate in 12 steps without CFG. Training slow
 help give broken faces and text at 12 steps, and only look right with CFG 3 and 48 steps. A training adapter prevents
 this: it sits frozen under your LoRA while training and is not saved in it. Use your LoRA alone when generating.
 
-Put an adapter into `models/loras` and select it as `training_adapter`. Two exist:
+Put an adapter into `models/loras` and select it as `training_adapter`. Two were tested:
 
 | Adapter | Size | |
 | --- | --- | --- |

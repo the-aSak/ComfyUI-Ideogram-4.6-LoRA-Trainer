@@ -127,7 +127,7 @@ step are processed one after another and need no more VRAM than a single one.
 steps = images x num_repeats x max_train_epochs / (batch_size x gradient_accumulation_steps)
 ```
 
-**Tested result:** a person LoRA from about 110 diverse synthetic images, trained for 36 epochs with the default settings
+**Tested result:** a person LoRA from 110 diverse synthetic images, trained for 36 epochs with the default settings
 and the Fizgig adapter, gave excellent results. That is 3960 images seen, or about 1000 steps, and took about 7 hours on an
 RTX 4070 Ti SUPER at 1024 px.
 

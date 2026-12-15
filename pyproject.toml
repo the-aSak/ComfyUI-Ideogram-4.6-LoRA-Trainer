@@ -1,0 +1,19 @@
+[project]
+name = "comfyui-ideogram-lora-trainer"
+description = "Train LoRAs for Ideogram 4.6 dev directly inside ComfyUI, with block swap for 16 GB GPUs and training adapters for 12-step LoRAs."
+version = "0.3.0"
+license = { file = "LICENSE" }
+dependencies = []
+
+[project.optional-dependencies]
+adamw8bit = ["bitsandbytes"]
+
+[project.urls]
+Repository = "https://github.com/the-aSak/ComfyUI-Ideogram-4.6-LoRA-Trainer"
+"Bug Tracker" = "https://github.com/the-aSak/ComfyUI-Ideogram-4.6-LoRA-Trainer/issues"
+
+[tool.comfy]
+PublisherId = "the-asak"
+DisplayName = "Ideogram 4.6 LoRA Trainer"
+Icon = ""
+requires-comfyui = ">=0.48.0"

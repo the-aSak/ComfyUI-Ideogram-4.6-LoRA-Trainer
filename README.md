@@ -1,19 +1,30 @@
 # Ideogram 4.6 LoRA Trainer for ComfyUI
 
-Train LoRAs for Ideogram 4.6 dev directly inside ComfyUI. The pack adds two nodes, needs no separate trainer, and its
-LoRAs load in ComfyUI's normal LoRA loader.
+Train LoRAs for Ideogram 4.6 dev directly inside ComfyUI, without a separate trainer. The LoRAs load in ComfyUI's
+normal LoRA loader and generate in Ideogram's usual 12 steps without CFG.
 
-- Trains from the bf16 or the int8 model, with block swap for GPUs with little memory
+<p align="center"><img src="docs/zorbli.jpg" width="420" alt="A small turquoise ceramic robot holding a HELLO sign on a snowy ridge"></p>
+<p align="center"><sub>A test subject learned from 4 images in 80 steps, generated in 12 steps without CFG</sub></p>
+
+- Trains from the bf16 or the int8 model, with block swap for GPUs with 16 GB or less
+- Supports [training adapters](#training-adapter), which keep LoRAs working at 12 steps without CFG
 - Sorts images of different sizes and shapes into buckets automatically
 - Caches latents and captions, and can stop and resume at any time
 - Optionally trains edits from before/after pairs
 - Follows [Ideogram's own LoRA recipe](https://github.com/ideogram-oss/ideogram4.6/tree/main/examples/lora_training),
   see [Defaults and their sources](#defaults-and-their-sources)
 
-> [!NOTE]
-> **Pre-release.** So far tested only in short runs on a few generated images. 75 steps were enough to teach a new
-> subject. Edit training had only begun to show its effect after 60 steps. The first run on a real dataset failed because
-> `adamw8bit` was broken before v0.2.2. Do not use or resume LoRAs trained with it in an earlier version.
+## Nodes
+
+All nodes are under `model/training/ideogram 4.6`.
+
+| Node | Inputs | Outputs | Purpose |
+| --- | --- | --- | --- |
+| **Ideogram 4.6 LoRA Dataset** | Image folder, model files | `dataset` | Encodes images and captions once and caches them |
+| **Ideogram 4.6 LoRA Train** | `dataset` | `lora_path`, `loss_map` | Trains and saves the LoRA. `loss_map` fits ComfyUI's Plot Loss Graph node |
+| **Ideogram 4.6 LoRA Average** | Paths of saved LoRAs | `lora_path` | Merges several epochs into one LoRA, see [Averaging epochs](#averaging-epochs) |
+
+All settings are explained in [Settings](#settings).
 
 ## Requirements
 
@@ -52,6 +63,9 @@ Hugging Face. You have to log in and accept the licence there. You need one of t
 
 bf16 is the original precision. int8 needs about half the memory, and its weights differ from bf16 by about 1 %.
 
+Also put the [Fizgig training adapter](https://huggingface.co/ShootTheSound/Fizgig-Ideogram-4.6-Training-Adapter)
+(`fizgig_ideogram_4.6_training_adapter_v2.safetensors`, 21 MB) into `models/loras`. See [Training adapter](#training-adapter).
+
 ## Quick start
 
 1. Put your images into one folder, each with a caption file of the same name:
@@ -66,8 +80,8 @@ bf16 is the original precision. int8 needs about half the memory, and its weight
 
 2. Open `example_workflows/ideogram_4.6_lora_training.json` in ComfyUI.
 3. In the dataset node, set `image_dir` and select your model files.
-4. In the training node, set `output_name` and `max_train_epochs`. [How long to train](#how-long-to-train) helps with
-   the number.
+4. In the training node, set `output_name` and `max_train_epochs`, and select the adapter as `training_adapter`.
+   [How long to train](#how-long-to-train) helps with the number of epochs.
 5. Queue the workflow. Progress, loss and peak VRAM appear in the console.
 
 The LoRA is saved to `models/loras` unless you set `output_dir`. You can close the browser while it trains, but ComfyUI
@@ -108,8 +122,11 @@ step are processed one after another and need no more VRAM than a single one.
 steps = images x num_repeats x max_train_epochs / (batch_size x gradient_accumulation_steps)
 ```
 
-As a starting point, the official diffusers example for one GPU trains 500 steps of 4 images, which is 2000 images seen.
-That is 50 epochs for 40 images, or 17 epochs for 120 images. On an RTX 4070 Ti SUPER at 1024 px it takes a good 3 hours.
+**Tested result:** a person LoRA from about 110 diverse synthetic images, trained for 36 epochs with the default settings
+and the Fizgig adapter, gave excellent results. That is 3960 images seen, or about 1000 steps, and took about 7 hours on an
+RTX 4070 Ti SUPER at 1024 px.
+
+For comparison, the official diffusers example for one GPU trains 500 steps of 4 images, which is 2000 images seen.
 Save often and compare the epochs, because the right length depends on the dataset.
 
 ## Output files
@@ -154,8 +171,10 @@ Leave `reference_dir` empty for normal training.
 
 ## Using the LoRA
 
-Load it with ComfyUI's LoRA loader. Ideogram 4.6 dev normally generates in 12 steps without CFG. Ideogram's own LoRA
-script uses CFG 3 with an empty negative prompt and 48 steps instead. Try both. In a short test, CFG 3 gave more detail.
+Load it with ComfyUI's LoRA loader and generate as usual, in 12 steps without CFG. Do not load the training adapter.
+
+LoRAs trained without an adapter need CFG 3 with an empty negative prompt and 48 steps instead, as in Ideogram's own LoRA
+script. That is about eight times slower.
 
 For LoRAs from edit training, connect the image to edit through ComfyUI's `ReferenceLatent` node.
 
@@ -259,7 +278,7 @@ reference image. `adamw8bit` uses epsilon 1e-8, because it cannot work with 1e-1
   training works. Values around 0.5 to 1.5 are normal.
 - **Test the first saved LoRAs.** Set `save_every_n_epochs` to 1 and cancel after a few epochs. Images made with that LoRA
   must still look normal. Then turn on `resume` and let it continue.
-- **Single epochs vary a lot.** Judge each with several seeds, and try [averaging](#averaging-epochs) the good range.
+- **Judge each epoch with several seeds.** Without a [training adapter](#training-adapter), single epochs vary a lot.
 - **The trainer stops by itself** with an error if the LoRA weights diverge.
 
 ## Training adapter
@@ -268,20 +287,22 @@ Ideogram 4.6 dev is distilled to generate in 12 steps without CFG. Training slow
 help give broken faces and text at 12 steps, and only look right with CFG 3 and 48 steps. A training adapter prevents
 this: it sits frozen under your LoRA while training and is not saved in it. Use your LoRA alone when generating.
 
-Two adapters exist. Put one into `models/loras` and select it as `training_adapter`:
+Put an adapter into `models/loras` and select it as `training_adapter`. Two exist:
 
-| Adapter | Size |
-| --- | --- |
-| [`fizgig_ideogram_4.6_training_adapter_v2.safetensors`](https://huggingface.co/ShootTheSound/Fizgig-Ideogram-4.6-Training-Adapter) | 21 MB |
-| [`ideogram46_training_adapter_v1.safetensors`](https://huggingface.co/ostris/ideogram_4_training_adapter) by ostris | 212 MB |
+| Adapter | Size | |
+| --- | --- | --- |
+| [Fizgig v2](https://huggingface.co/ShootTheSound/Fizgig-Ideogram-4.6-Training-Adapter) | 21 MB | **Recommended.** Tested on a full person LoRA |
+| [ostris v1](https://huggingface.co/ostris/ideogram_4_training_adapter) | 212 MB | Works as well |
 
-In a test with 4 images and 80 steps, both kept backgrounds sharp and learned the subject faster than training without
-one. Neither was clearly better.
+In a short test with 4 images, both kept backgrounds sharp and learned the subject faster than training without an
+adapter, and neither was clearly better. Fizgig v2 is the recommendation because it was also tested on a full run and is
+ten times smaller.
 
 ## Averaging epochs
 
-Single epochs can differ a lot: one looks great, the next one is broken. The node **Ideogram 4.6 LoRA Average** combines
-several saved epochs of one training into one LoRA, which evens that out. It needs no GPU time worth mentioning.
+The node **Ideogram 4.6 LoRA Average** combines several saved epochs of one training into one LoRA. It needs no GPU time
+worth mentioning. With a training adapter, epochs are consistent enough that it is rarely needed. Without one, it evens out
+epochs of uneven quality, but only a little.
 
 1. In Windows Explorer, select the epochs, for example `-000021` to `-000032`, then Shift + right-click and *Copy as path*.
 2. Paste them into `lora_files` and set `output_name`.
@@ -305,7 +326,7 @@ The self-test needs a CUDA GPU but no model files. Run it in the `ComfyUI` folde
 ..\python_embeded\python.exe -s custom_nodes\ComfyUI-Ideogram-LoRA-Trainer\tests\test_trainer.py
 ```
 
-## Model licence
+## Licence
 
-Ideogram 4.6 dev and LoRAs trained on it fall under
-[Ideogram's non-commercial licence](https://github.com/ideogram-oss/ideogram4.6/blob/main/model_licenses/LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL).
+The code is licensed under [GPL-3.0](LICENSE), like ComfyUI. Ideogram 4.6 has
+[its own licence](https://github.com/ideogram-oss/ideogram4.6/blob/main/model_licenses/LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL).

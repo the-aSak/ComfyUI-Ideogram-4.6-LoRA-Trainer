@@ -66,10 +66,10 @@ Hugging Face. You have to log in and accept the licence there. You need one of t
 | Text encoder | `qwen3vl_8b_int8_convrot.safetensors` | 9.4 GB | `models/text_encoders` |
 | VAE | `flux2-vae.safetensors` | 0.3 GB | `models/vae` |
 
-bf16 is the original precision. int8 needs about half the memory, and its weights differ from bf16 by about 1 %.
-
 Also put the [Fizgig training adapter](https://huggingface.co/ShootTheSound/Fizgig-Ideogram-4.6-Training-Adapter)
 (`fizgig_ideogram_4.6_training_adapter_v2.safetensors`, 21 MB) into `models/loras`. See [Training adapter](#training-adapter).
+
+bf16 is the original precision. int8 needs about half the memory, and its weights differ from bf16 by about 1 %.
 
 ## Quick start
 
@@ -209,7 +209,7 @@ For LoRAs from edit training, connect the image to edit through ComfyUI's `Refer
 | `save_every_n_epochs` | 2 | How often the LoRA is saved |
 | `learning_rate` | 0.0001 | |
 | `optimizer` | `adamw` | `adamw8bit` saves about 0.5 GB VRAM at dim 32 and needs `bitsandbytes`. One more swapped block saves as much |
-| `blocks_to_swap` | 20 | How many of the 34 model blocks stay in RAM, see [VRAM](#vram) |
+| `blocks_to_swap` | 20 | How many of the 34 model blocks stay in RAM. Depends on your VRAM, 20 works comfortably on 16 GB cards, see [VRAM](#vram) |
 | `batch_size` | 1 | Images processed at the same time. Higher values need more VRAM |
 | `gradient_accumulation_steps` | 4 | Batches per optimizer step |
 | `timestep_sampling` | `ideogram` | `ideogram` is the official schedule. Alternatives: `shift` and `uniform` |
@@ -218,13 +218,13 @@ For LoRAs from edit training, connect the image to edit through ComfyUI's `Refer
 | `lr_warmup_steps` | 0 | Steps in which the learning rate rises to its full value |
 | `max_grad_norm` | 1.0 | Gradient clipping. 0 turns it off |
 | `caption_dropout` | 0.1 | Share of images trained without caption and reference, so that the LoRA also works with CFG |
-| `ema_decay` | 0 | Above 0, also saves a moving average of the LoRA. Only useful from about 2000 steps |
+| `ema_decay` | 0 | Above 0, also saves a moving average of the LoRA |
 | `training_seed` | 42 | Seed for image order and noise |
 | `save_state` | on | Save the state needed to resume |
 | `resume` | off | Continue an earlier run |
 | `checkpoint_cpu_offload` | off | Saves about 0.9 GB more VRAM at 1024 px, slightly slower |
 | `state_file` | empty | State to resume from. Empty: the one that belongs to `output_name` |
-| `training_adapter` | `none` | A [training adapter](#training-adapter) from `models/loras`. Recommended |
+| `training_adapter` | `fizgig_ideogram_4.6_training_adapter_v2.safetensors` | A [training adapter](#training-adapter) from `models/loras`. Recommended |
 
 ## VRAM
 

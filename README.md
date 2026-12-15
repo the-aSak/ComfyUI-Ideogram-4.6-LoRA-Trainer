@@ -34,6 +34,11 @@ All settings are explained in [Settings](#settings).
 
 ## Installation
 
+**ComfyUI Manager:** search for *Ideogram 4.6 LoRA Trainer* and install it, or run
+`comfy node install comfyui-ideogram-lora-trainer`. Then continue with step 2.
+
+**Manually:**
+
 1. Open a terminal in `ComfyUI/custom_nodes` and run:
 
    ```

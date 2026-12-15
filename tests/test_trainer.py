@@ -298,6 +298,30 @@ def test_comfy_loads_every_key(lora_path):
     assert len(patches) == len(key_map)
 
 
+def test_average(tmp, lora):
+    average = importlib.import_module(f"{PACK.name}.average")
+    generator = torch.Generator().manual_seed(3)
+    sd = load_file(lora)
+    other = {k: v + torch.randn(v.shape, generator=generator).to(v.dtype) * 0.01 if v.ndim == 2 else v for k, v in sd.items()}
+    save_file(other, str(tmp / "other.safetensors"))
+    paths = average.parse_paths(f'"{lora}"\r\n{tmp / "other.safetensors"}\n')
+    full = load_file(average.average_loras(paths, str(tmp / "avg_full.safetensors"), 1024))
+    small = load_file(average.average_loras(paths, str(tmp / "avg.safetensors"), 0))
+    def delta(d, layer):
+        return d[f"{layer}.lora_up.weight"].float() @ d[f"{layer}.lora_down.weight"].float() * d[f"{layer}.alpha"] / d[f"{layer}.lora_down.weight"].shape[0]
+    for layer in (k.removesuffix(".alpha") for k in sd if k.endswith(".alpha")):
+        expected = (delta(sd, layer) + delta(other, layer)) / 2
+        error = (delta(full, layer) - expected).norm() / expected.norm()
+        assert error < 0.01, (layer, error)
+        assert small[f"{layer}.lora_down.weight"].shape == sd[f"{layer}.lora_down.weight"].shape
+    test_comfy_loads_every_key(str(tmp / "avg.safetensors"))
+    try:
+        average.average_loras(paths, str(tmp / "avg.safetensors"), 0)
+        raise AssertionError("must not overwrite")
+    except ValueError as e:
+        assert "already exists" in str(e)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         tmp = Path(tmp)
@@ -322,6 +346,8 @@ if __name__ == "__main__":
         print("ok: diverged weights stop the run")
         test_comfy_loads_every_key(lora)
         test_fused_qkv_equals_separate_loras(tmp)
+        test_average(tmp, lora)
+        print("ok: average")
         print("ok: ComfyUI LoRA loader")
         test_resume_is_exact_and_protects_files(path, tmp, "adamw", references=True)
         print("ok: edit pairs")

@@ -258,7 +258,19 @@ reference image. `adamw8bit` uses epsilon 1e-8, because it cannot work with 1e-1
   training works. Values around 0.5 to 1.5 are normal.
 - **Test the first saved LoRAs.** Set `save_every_n_epochs` to 1 and cancel after a few epochs. Images made with that LoRA
   must still look normal. Then turn on `resume` and let it continue.
+- **Single epochs vary a lot.** Judge each with several seeds, and try [averaging](#averaging-epochs) the good range.
 - **The trainer stops by itself** with an error if the LoRA weights diverge.
+
+## Averaging epochs
+
+Single epochs can differ a lot: one looks great, the next one is broken. The node **Ideogram 4.6 LoRA Average** combines
+several saved epochs of one training into one LoRA, which evens that out. It needs no GPU time worth mentioning.
+
+1. In Windows Explorer, select the epochs, for example `-000021` to `-000032`, then Shift + right-click and *Copy as path*.
+2. Paste them into `lora_files` and set `output_name`.
+3. Queue it. The result is saved in `models/loras` unless you set `output_dir`.
+
+`network_dim` 0 keeps the rank of the epochs. The console shows how much of the average that rank keeps.
 
 ## Good to know
 

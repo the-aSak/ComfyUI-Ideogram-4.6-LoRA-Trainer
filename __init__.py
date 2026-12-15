@@ -7,6 +7,7 @@ from typing_extensions import override
 import folder_paths
 from comfy_api.latest import ComfyExtension, io
 
+from .average import average_loras, parse_paths
 from .dataset import find_images, find_references, prepare_dataset
 from .trainer import train
 
@@ -108,10 +109,36 @@ class Ideogram46LoraTrain(io.ComfyNode):
         return io.NodeOutput(path, {"loss": losses})
 
 
+class Ideogram46LoraAverage(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="Ideogram46LoraAverage",
+            display_name="Ideogram 4.6 LoRA Average",
+            category="model/training/ideogram 4.6",
+            description="Averages several saved epochs of one training into one LoRA. That evens out how much single epochs differ.",
+            is_output_node=True,
+            inputs=[
+                io.String.Input("lora_files", multiline=True, default="", tooltip="Full paths of the LoRAs, one per line. In Windows Explorer: select the files, then Shift + right-click, Copy as path."),
+                io.String.Input("output_name", default="my_ideogram_lora_average"),
+                io.String.Input("output_dir", default="", tooltip="Empty: ComfyUI's models/loras folder."),
+                io.Int.Input("network_dim", default=0, min=0, max=1024, tooltip="Rank of the result. 0 keeps the rank of the averaged LoRAs. Higher keeps more of the average, but makes the file bigger."),
+            ],
+            outputs=[io.String.Output(display_name="lora_path")],
+        )
+
+    @classmethod
+    def execute(cls, lora_files, output_name, output_dir, network_dim):
+        output_dir = output_dir.strip() or folder_paths.get_folder_paths("loras")[0]
+        os.makedirs(output_dir, exist_ok=True)
+        path = os.path.join(output_dir, output_name.strip().removesuffix(".safetensors") + ".safetensors")
+        return io.NodeOutput(average_loras(parse_paths(lora_files), path, network_dim))
+
+
 class IdeogramLoraTrainerExtension(ComfyExtension):
     @override
     async def get_node_list(self):
-        return [Ideogram46LoraDataset, Ideogram46LoraTrain]
+        return [Ideogram46LoraDataset, Ideogram46LoraTrain, Ideogram46LoraAverage]
 
 
 async def comfy_entrypoint():

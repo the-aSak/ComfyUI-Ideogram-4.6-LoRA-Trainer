@@ -239,10 +239,8 @@ Peak memory of the training at 1024 px, dim 32 and batch size 1. Windows and the
 | int8 | 10 | `adamw8bit` | 9.7 GB |
 | int8 | 34 | `adamw` | 4.3 GB |
 
-- **Speed:** about 6 seconds per image on an RTX 4070 Ti SUPER in all these settings, 9 seconds with edit training.
-- **Block swap:** each swapped block saves about 0.53 GB with bf16 and 0.27 GB with int8, and costs hardly any speed.
-- **Swapping too little is slow.** Once the GPU memory is full, Windows moves part of it to RAM and training becomes
-  several times slower. If your steps take much longer than expected, raise `blocks_to_swap`.
+- **Speed:** about 6 seconds per image on an RTX 4070 Ti SUPER with `blocks_to_swap 20`, 9 seconds with edit training.
+- **Block swap:** each swapped block saves about 0.53 GB with bf16 and 0.27 GB with int8.
 - **RAM:** swapped blocks are read through the file cache of the operating system. Free RAM makes that fast.
 
 ## Defaults and their sources
